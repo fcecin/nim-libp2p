@@ -145,7 +145,9 @@ func new*(
 #########################
 
 proc notifyChangeHandlers(peerBook: BasePeerBook, peerId: PeerId) =
-  for handler in peerBook.changeHandlers:
+  # A handler can add or remove handlers, thus the loop uses a copy of the list.
+  # A `let` is not a copy with `--mm:refc`.
+  for handler in toSeq(peerBook.changeHandlers):
     handler(peerId)
 
 func `[]`*[T](peerBook: PeerBook[T], peerId: PeerId): T =
@@ -174,6 +176,11 @@ func contains*[T](peerBook: PeerBook[T], peerId: PeerId): bool =
 proc addHandler*[T](peerBook: PeerBook[T], handler: PeerBookChangeHandler) =
   ## Adds a callback that will be called everytime the book changes
   peerBook.changeHandlers.add(handler)
+
+proc removeHandler*[T](peerBook: PeerBook[T], handler: PeerBookChangeHandler) =
+  ## Removes a callback that `addHandler` added.
+  ## A notification that is in progress can call it one last time.
+  peerBook.changeHandlers.keepItIf(it != handler)
 
 func len*[T](peerBook: PeerBook[T]): int =
   peerBook.book.len
