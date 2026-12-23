@@ -5,7 +5,7 @@
 
 ## This module implements wire network connection procedures.
 import chronos, stew/endians2
-import multiaddress, multicodec, errors, utils/macroutils
+import multiaddress, multicodec, errors, utils/macroutils, ./utils/ipaddr
 
 export multiaddress, chronos
 
@@ -168,7 +168,9 @@ proc isGlobalMA*(ma: MultiAddress): bool =
   let hostIP = initTAddress(ma).valueOr:
     return false
 
-  hostIP.isGlobal()
+  # `toIpAddress` accepts only the IP families, and a unix address has no IP.
+  hostIP.family in {AddressFamily.IPv4, AddressFamily.IPv6} and
+    hostIP.toIpAddress().isGlobalIP()
 
 proc isPublicMA*(ma: MultiAddress): bool =
   if DNS.matchPartial(ma):

@@ -22,11 +22,15 @@ import ../../tools/[unittest, futures, crypto, multiaddress]
 
 const VerifyInterval = 50.milliseconds
 
-proc createSwitch(minCount = DefaultObservedAddrMinCount, relay: Relay = nil): Switch =
+proc createSwitch(
+    minCount = DefaultObservedAddrMinCount,
+    relay: Relay = nil,
+    address = TcpWildcardAddress,
+): Switch =
   return SwitchBuilder
     .new()
     .withRng(rng())
-    .withAddresses(@[TcpWildcardAddress])
+    .withAddresses(@[address])
     .withWildcardResolver(false)
     .withTcpTransport()
     .withYamux()
@@ -137,7 +141,7 @@ suite "AutonatV2 Service":
       )
       relayClient = RelayClient.new()
       node = createSwitch(relay = relayClient)
-      peer = createSwitch(relay = Relay.new())
+      peer = createSwitch(relay = Relay.new(), address = TcpAutoAddress)
       autoRelay = AutoRelayService.new(1, relayClient, onReservation, rng())
       hp = HPService.new(nil, autoRelay, service.reachabilityObservers)
     await allFuturesRaising(startAutonatSwitch(node, service), peer.start())
