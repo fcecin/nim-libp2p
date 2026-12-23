@@ -233,6 +233,39 @@ suite "MuxerStore":
     discard store.add(muxIn)
     check store.selectMuxer(pid, Direction.Out) == nil
 
+  asyncTest "selectMuxer skips an upgrading muxer only on request":
+    let store = MuxerStore.new()
+    makeMuxer(upgrading, pid)
+    makeMuxer(ready, pid)
+    upgrading.upgrading = true
+
+    discard store.add(upgrading)
+    check store.selectMuxer(pid, Direction.In) == upgrading
+    check store.selectMuxer(pid, Direction.In, skipUpgrading = true) == nil
+
+    discard store.add(ready)
+    check store.selectMuxer(pid, Direction.In) == upgrading
+    check store.selectMuxer(pid, Direction.In, skipUpgrading = true) == ready
+
+    upgrading.upgrading = false
+    check store.selectMuxer(pid, Direction.In, skipUpgrading = true) == upgrading
+
+  asyncTest "selectMuxer skips closed and EOF muxers":
+    let store = MuxerStore.new()
+    makeMuxer(closed, pid)
+    makeMuxer(atEof, pid)
+    makeMuxer(open, pid)
+
+    discard store.add(closed)
+    discard store.add(atEof)
+    await closed.close()
+    atEof.connection.isEof = true
+    check store.count(pid) == 2
+    check store.selectMuxer(pid, Direction.In) == nil
+
+    discard store.add(open)
+    check store.selectMuxer(pid, Direction.In) == open
+
   asyncTest "getAll returns all muxers grouped by peer":
     let store = MuxerStore.new()
     makeMuxer(mux1, pidA, Direction.In)
