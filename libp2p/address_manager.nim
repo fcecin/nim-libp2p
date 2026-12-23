@@ -5,6 +5,7 @@
 ## address, and the complete address mapper chain. The wildcard
 ## resolver, the NAT port mapper, AutoNAT, AutoRelay and the explicit announce
 ## list all feed it.
+## The operator-pinned addresses also feed it, and they stay in the announce set.
 
 {.push raises: [].}
 
@@ -52,6 +53,7 @@ type
     Circuit
     Listen
     Announced
+    Pinned ## Operator-pinned address, announced even when Unreachable or redundant.
 
   AddrState* {.pure.} = enum
     Unverified
@@ -103,9 +105,10 @@ type
     candidates: OrderedTable[MultiAddress, AddrCandidate]
     mappers: seq[SourcedMapper]
     chainAddrs: Table[MultiAddress, set[AddrSource]]
-    configuredAddrs: seq[MultiAddress]
+    listenAddrs: seq[MultiAddress]
     actualAddrs: seq[MultiAddress]
     explicitAddrs: seq[MultiAddress]
+    pinnedAddrs: seq[MultiAddress]
     policy: PeerAddressPolicy
     hasBoundAddrs: bool
     revision: uint64
@@ -151,18 +154,22 @@ func shuttingDown*(self: AddressManager): bool =
   self.shuttingDown
 
 func listenAddrs*(self: AddressManager): seq[MultiAddress] =
-  self.configuredAddrs
+  self.listenAddrs
 
 func boundAddrs*(self: AddressManager): seq[MultiAddress] =
-  if self.hasBoundAddrs: self.actualAddrs else: self.configuredAddrs
+  if self.hasBoundAddrs: self.actualAddrs else: self.listenAddrs
 
 func announcedAddrs*(self: AddressManager): seq[MultiAddress] =
   self.explicitAddrs
 
+func pinnedAddrs*(self: AddressManager): seq[MultiAddress] =
+  ## The addresses of `setPinnedAddrs`, also the ones that `resolve` skips.
+  self.pinnedAddrs
+
 proc setListenAddrs*(self: AddressManager, addrs: seq[MultiAddress]) =
-  if self.configuredAddrs == addrs:
+  if self.listenAddrs == addrs:
     return
-  self.configuredAddrs = addrs
+  self.listenAddrs = addrs
   self.invalidate()
 
 proc setBoundAddrs*(self: AddressManager, addrs: seq[MultiAddress]) =
@@ -173,9 +180,37 @@ proc setBoundAddrs*(self: AddressManager, addrs: seq[MultiAddress]) =
     self.invalidate()
 
 proc setAnnouncedAddrs*(self: AddressManager, addrs: seq[MultiAddress]) =
+  ## Overrides the entire announce set, so the node announces only `addrs`.
+  ## An override also hides the addresses of `setPinnedAddrs`.
+  ## An empty `addrs` removes the override.
+  ## The addresses stay set after `stop` and `start`.
   if self.explicitAddrs == addrs:
     return
   self.explicitAddrs = addrs
+  self.invalidate()
+
+func isDialablePinnedAddr(address: MultiAddress): bool =
+  ## False for a wildcard IP or a port 0.
+  ## `isDialableMA` accepts all relay addresses, so give it only the host and the port.
+  let hostAndPort = address[0 .. 1].valueOr:
+    address
+  hostAndPort.isDialableMA()
+
+proc setPinnedAddrs*(self: AddressManager, addrs: seq[MultiAddress]) =
+  ## Announces `addrs` together with the addresses of the mapper chain.
+  ## Use `setAnnouncedAddrs` to announce only a fixed list, which overrides `addrs`.
+  ## A pinned address stays in the announce set when it is `Unreachable`.
+  ## A pinned relay address also stays when a direct address makes it redundant.
+  ## In these two cases, it goes after all the other addresses.
+  ## An `Unreachable` private address keeps its place, because it can work on a LAN.
+  ## `resolve` skips an address with a wildcard IP or a port 0.
+  ## The addresses stay set after `stop` and `start`, and a new call replaces them.
+  if self.pinnedAddrs == addrs:
+    return
+  for address in addrs:
+    if not address.isDialablePinnedAddr():
+      warn "Pinned address has a wildcard IP or a port 0, skipping it", address
+  self.pinnedAddrs = addrs
   self.invalidate()
 
 proc setAddressPolicy*(self: AddressManager, policy: PeerAddressPolicy) =
@@ -451,6 +486,7 @@ func isChainProduced(self: AddressManager, address: MultiAddress): bool =
 
 proc addMapper*(self: AddressManager, mapper: AddressMapper, source: AddrSource) =
   ## Setters only invalidate resolution; the caller chooses when to resolve.
+  ## The manager gives `source` only to the addresses that `mapper` adds.
   if mapper.isNil():
     return
   self.mappers.add(SourcedMapper(mapper: mapper, source: source))
@@ -613,6 +649,9 @@ func isRedundantRelay(
     return false
   ip.family in confirmed
 
+func isPinned(self: AddressManager, address: MultiAddress): bool =
+  AddrSource.Pinned in self.candidates.getOrDefault(address).sources
+
 iterator fedAddrs(self: AddressManager): MultiAddress =
   ## The candidates a feeder offers, which no mapper of the chain produces.
   for address in self.candidates.keys:
@@ -620,21 +659,21 @@ iterator fedAddrs(self: AddressManager): MultiAddress =
       yield address
 
 func announceSet(
-    self: AddressManager, mappedAddrs: seq[MultiAddress]
+    self: AddressManager, mappedAddrs, pinnedAddrs: seq[MultiAddress]
 ): seq[MultiAddress] =
   ## Every confirmed or unverified candidate; unreachable and redundant ones stay out.
+  ## A pinned one stays in, but after the others, because peers dial in this order.
   let confirmed = self.confirmedFamilies()
-  var res: seq[MultiAddress]
-  template addIfAnnounceable(address: MultiAddress) =
-    if address notin res and self.isAnnounceable(address) and
-        not self.isRedundantRelay(address, confirmed):
+  var res, redundant, withheld: seq[MultiAddress]
+  for address in deduplicate(mappedAddrs & pinnedAddrs & toSeq(self.fedAddrs())):
+    if not self.isAnnounceable(address):
+      withheld.add(address)
+    elif self.isRedundantRelay(address, confirmed):
+      redundant.add(address)
+    else:
       res.add(address)
-
-  for address in mappedAddrs:
-    addIfAnnounceable(address)
-  for address in self.fedAddrs():
-    addIfAnnounceable(address)
-  res
+  # An unreachable address goes last, because it can use a full dial timeout.
+  res & (redundant & withheld).filterIt(self.isPinned(it))
 
 proc notifyReachability(self: AddressManager) {.async: (raises: [CancelledError]).} =
   if not self.started or self.shuttingDown or self.deferReachability:
@@ -702,6 +741,7 @@ proc resolve*(
     let
       inputAddrs = self.boundAddrs()
       announced = self.explicitAddrs
+      pinned = self.pinnedAddrs.filterIt(it.isDialablePinnedAddr())
       snapshot = self.mappers
       policy = self.policy
 
@@ -717,16 +757,18 @@ proc resolve*(
       for address in mapped.filterIt(it notin addrs):
         produced.mgetOrPut(address, {}).incl(sourced.source)
       addrs = mapped
+    for address in pinned:
+      produced.mgetOrPut(address, {}).incl(AddrSource.Pinned)
     for address in announced:
       produced.mgetOrPut(address, {}).incl(AddrSource.Announced)
     if invalidated():
       return AddressResolution(revision: revision, stale: true)
-    self.track(produced, addrs & announced)
+    self.track(produced, addrs & pinned & announced)
     let resolved =
       if announced.len > 0:
         announced
       else:
-        self.announceSet(addrs)
+        self.announceSet(addrs, pinned)
     res = AddressResolution(revision: revision, addrs: policy.filterAddrs(resolved))
   # Callbacks may request another resolution, so never invoke them under the lock.
   self.notifyReachabilitySoon()
