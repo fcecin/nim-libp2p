@@ -108,6 +108,17 @@ func backoffToRecord(self: Dialer, bypassBackoff: bool): Opt[DialBackoff] =
   else:
     self.dialBackoff
 
+proc closeAbandoned[T: RawConn | Muxer, E](
+    fut: InternalRaisesFuture[T, E]
+) {.async: (raises: []).} =
+  ## Ends a dial step that the caller gave up, and closes the result of the step.
+  ## A step can complete at the same time as its deadline or its cancel.
+  await noCancel fut.cancelAndWait()
+  if fut.completed():
+    let connected = fut.value()
+    if not connected.isNil():
+      await noCancel connected.close()
+
 proc dialAndUpgrade*(
     self: Dialer,
     peerId: Opt[PeerId],
@@ -119,9 +130,11 @@ proc dialAndUpgrade*(
     reach = DialReach(),
     bypassBackoff = false,
     recordAddress = true,
+    ephemeral = false,
 ): Future[Muxer] {.async: (raises: [CancelledError]).} =
   ## Dial one resolved address, below candidate selection. Nil when no transport connects.
   ## With `recordAddress`, the peer store keeps an address that connects as verified.
+  ## An `ephemeral` dial uses a socket that no other connection uses.
 
   let transport = self.transportFor(addrs).valueOr:
     return nil
@@ -148,14 +161,21 @@ proc dialAndUpgrade*(
       libp2p_dial_duration_seconds.observeDuration(dialStarted, ["cancelled"])
 
   trace "Address dial started", peerId, address = addrs, hostname
+  libp2p_total_dial_attempts.inc()
+  let dialFut =
+    if ephemeral:
+      transport.dialEphemeral(hostname, addrs, peerId)
+    else:
+      transport.dial(hostname, addrs, peerId, dir)
   let dialed =
     try:
-      libp2p_total_dial_attempts.inc()
-      transport.dial(hostname, addrs, peerId, dir).awaitWithDeadline(deadline)
+      dialFut.awaitWithDeadline(deadline)
     except CancelledError as e:
+      await noCancel dialFut.closeAbandoned()
       trace "Address dial canceled", err = e.msg, peerId, address = addrs
       raise e
     except CatchableError as e:
+      await noCancel dialFut.closeAbandoned()
       attemptOutcome = "failed"
       trace "Address dial failed", err = e.msg, peerId, address = addrs, hostname
       libp2p_failed_dials.inc()
@@ -169,17 +189,20 @@ proc dialAndUpgrade*(
 
   libp2p_successful_dials.inc()
 
+  # A DCUtR simultaneous dial leaves both sides Outbound, so the initiator takes `dir`.
+  dialed.dir = dir
+  let upgradeFut = transport.upgrade(dialed, peerId)
   let mux =
     try:
-      # A DCUtR simultaneous dial leaves both sides Outbound, so the initiator takes `dir`.
-      dialed.dir = dir
-      transport.upgrade(dialed, peerId).awaitWithDeadline(deadline)
+      upgradeFut.awaitWithDeadline(deadline)
     except CancelledError as e:
-      await dialed.close()
+      await noCancel upgradeFut.closeAbandoned()
+      await noCancel dialed.close()
       raise e
     except CatchableError as e:
       # Another transport for the same address fails the same way, so give this one up.
-      await dialed.close()
+      await noCancel upgradeFut.closeAbandoned()
+      await noCancel dialed.close()
       attemptOutcome = "failed"
       trace "Connection upgrade failed", err = e.msg, peerId, address = addrs, hostname
       if dialed.dir == Direction.Out:
@@ -408,6 +431,7 @@ proc dialInOrder(
     reach: DialReach,
     bypassBackoff: bool,
     recordAddress: bool,
+    ephemeral: bool,
 ): Future[Muxer] {.async: (raises: [CancelledError]).} =
   ## Resolve one address at a time and dial it right away, up to `MaxDialCandidates` dials.
 
@@ -425,7 +449,7 @@ proc dialInOrder(
       for candidate in resolvedCandidates:
         let mux = await self.dialAndUpgrade(
           candidate.peerId, candidate.hostname, candidate.address, dir, deadline,
-          forceDial, reach, bypassBackoff, recordAddress,
+          forceDial, reach, bypassBackoff, recordAddress, ephemeral,
         )
         if not isNil(mux):
           return mux
@@ -444,6 +468,7 @@ proc dialRanked(
     reach: DialReach,
     bypassBackoff: bool,
     recordAddress: bool,
+    ephemeral: bool,
 ): DialAttempt =
   ## Dial the wire addresses at once and each name's addresses as it resolves, best rank first.
 
@@ -453,7 +478,7 @@ proc dialRanked(
     attempt = proc(candidate: DialCandidate): DialAttempt =
       self.dialAndUpgrade(
         candidate.peerId, candidate.hostname, candidate.address, dir, deadline,
-        forceDial, reach, bypassBackoff, recordAddress,
+        forceDial, reach, bypassBackoff, recordAddress, ephemeral,
       ),
     expand = proc(candidate: DialCandidate): CandidateLookup =
       self.expandCandidate(candidate, deadline),
@@ -474,6 +499,7 @@ proc tryDialAndUpgrade(
     reach: DialReach,
     bypassBackoff = false,
     recordAddress = true,
+    ephemeral = false,
 ): Future[LPResult[Muxer]] {.async: (raises: [CancelledError]).} =
   let dialAddrs = normalizedDialAddrs(peerId, addrs)
   trace "Peer dial started", peerId, addresses = dialAddrs
@@ -494,11 +520,13 @@ proc tryDialAndUpgrade(
   let mux =
     if self.dialRanking or bypassBackoff:
       await self.dialRanked(
-        peerId, dialAddrs, dir, deadline, forceDial, reach, bypassBackoff, recordAddress
+        peerId, dialAddrs, dir, deadline, forceDial, reach, bypassBackoff,
+        recordAddress, ephemeral,
       )
     else:
       await self.dialInOrder(
-        peerId, dialAddrs, dir, deadline, forceDial, reach, bypassBackoff, recordAddress
+        peerId, dialAddrs, dir, deadline, forceDial, reach, bypassBackoff,
+        recordAddress, ephemeral,
       )
   if not mux.isNil:
     outcome = "connected"
@@ -517,11 +545,14 @@ proc dialAndUpgrade*(
     reach = DialReach(),
     bypassBackoff = false,
     recordAddress = true,
+    ephemeral = false,
 ): Future[Muxer] {.async: (raises: [CancelledError]).} =
   ## Dial the addresses, sharing one `deadline`. Nil when all of them fail.
+  ## An `ephemeral` dial uses a socket that no other connection uses.
   (
     await self.tryDialAndUpgrade(
-      peerId, addrs, dir, deadline, forceDial, reach, bypassBackoff, recordAddress
+      peerId, addrs, dir, deadline, forceDial, reach, bypassBackoff, recordAddress,
+      ephemeral,
     )
   ).valueOr:
     nil
@@ -923,6 +954,8 @@ proc tryDial*(
   ## Create a protocol stream in order to check
   ## if a connection is possible.
   ## Doesn't use the Connection Manager to save it.
+  ## Dials from a new socket, because the NAT of the peer can let in a dial from
+  ## a socket that the peer already sends packets to.
   ## Returns the observed address when the probe succeeds.
   ##
 
@@ -935,6 +968,7 @@ proc tryDial*(
       Moment.now() + self.dialTimeout,
       forceDial = false,
       reach = DialReach(),
+      ephemeral = true,
     )
   ).valueOr:
     raise error.toException(DialFailedError, "tryDial failed")

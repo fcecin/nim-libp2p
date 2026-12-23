@@ -91,30 +91,57 @@ method sendDialRequest(
     raise e
   AutonatV2Response(reachability: self.replies.getOrDefault(pid))
 
+proc makeClient(
+    reachability: NetworkReachability, expectedDials: int
+): VerifierClientMock =
+  VerifierClientMock.new(
+    AutonatV2Response(
+      reachability: reachability,
+      dialResp: DialResponse(
+        status: ResponseStatus.Ok,
+        dialStatus: Opt.some(DialStatus.Ok),
+        addrIdx: Opt.some(0.AddrIdx),
+      ),
+    ),
+    expectedDials = expectedDials,
+  )
+
+proc makeDefaultPair(
+    reachability: NetworkReachability, expectedDials = 1, address: MultiAddress
+): VerifierPair {.raises: [LPError].} =
+  ## A pair whose verifier has the default options.
+  let
+    switch = makeStandardSwitch(address)
+    client = makeClient(reachability, expectedDials)
+  VerifierPair(
+    switch: switch,
+    peer: makeStandardSwitchBuilder(address).withAutonatV2Server().build(),
+    client: client,
+    verifier: AutonatV2Verifier.new(switch, client),
+  )
+
 proc makePair(
     reachability: NetworkReachability,
     expectedDials = 1,
     negativeQuorum: Positive = DefaultNegativeQuorum,
+    address = ma("/memorytransport/*"),
+    skipPinholePeers = true,
+    skipLanPeers = true,
 ): VerifierPair {.raises: [LPError].} =
   let
-    switch = makeStandardSwitch(ma("/memorytransport/*"))
-    client = VerifierClientMock.new(
-      AutonatV2Response(
-        reachability: reachability,
-        dialResp: DialResponse(
-          status: ResponseStatus.Ok,
-          dialStatus: Opt.some(DialStatus.Ok),
-          addrIdx: Opt.some(0.AddrIdx),
-        ),
-      ),
-      expectedDials = expectedDials,
-    )
+    switch = makeStandardSwitch(address)
+    client = makeClient(reachability, expectedDials)
   VerifierPair(
     switch: switch,
-    peer:
-      makeStandardSwitchBuilder(ma("/memorytransport/*")).withAutonatV2Server().build(),
+    peer: makeStandardSwitchBuilder(address).withAutonatV2Server().build(),
     client: client,
-    verifier: AutonatV2Verifier.new(switch, client, negativeQuorum = negativeQuorum),
+    verifier: AutonatV2Verifier.new(
+      switch,
+      client,
+      negativeQuorum = negativeQuorum,
+      skipPinholePeers = skipPinholePeers,
+      skipLanPeers = skipLanPeers,
+    ),
   )
 
 proc start(self: VerifierPair) {.async.} =
@@ -144,7 +171,10 @@ proc stop(self: VoterNetwork) {.async.} =
   await stopNodes(self.voters & self.switch)
 
 proc makeVerifier(
-    self: VoterNetwork, negativeQuorum, positiveQuorum: Positive, groupByIp = true
+    self: VoterNetwork,
+    negativeQuorum, positiveQuorum: Positive,
+    groupByIp = true,
+    skipLanPeers = true,
 ): AutonatV2Verifier =
   AutonatV2Verifier.new(
     self.switch,
@@ -152,12 +182,13 @@ proc makeVerifier(
     negativeQuorum = negativeQuorum,
     positiveQuorum = positiveQuorum,
     groupByIp = groupByIp,
+    skipLanPeers = skipLanPeers,
   )
 
 proc makeVerifier(
-    self: VoterNetwork, quorum: Positive, groupByIp = true
+    self: VoterNetwork, quorum: Positive, groupByIp = true, skipLanPeers = true
 ): AutonatV2Verifier =
-  self.makeVerifier(quorum, quorum, groupByIp)
+  self.makeVerifier(quorum, quorum, groupByIp, skipLanPeers)
 
 proc waitForRequests(self: VoterNetwork, count: int) {.async.} =
   ## Returns when `count` requests were sent since the ballot started.
@@ -194,6 +225,18 @@ proc place(self: VoterNetwork, voter: PeerId, address: MultiAddress) =
   for muxer in self.switch.connManager.getConnections(voter).get():
     muxer.connection.observedAddr = Opt.some(address)
 
+proc asksPeer(self: VerifierPair, address: MultiAddress): Future[bool] {.async.} =
+  ## True when a check of `address` asks the peer.
+  let dials = self.client.dials
+  let state = await self.verifier.verify(address)
+  check state.isSome() == (self.client.dials > dials)
+  state.isSome()
+
+proc setRemoteAddr(self: VerifierPair, dir: Direction, address: Opt[MultiAddress]) =
+  ## Puts the peer at `address`, as the connection in the direction `dir` shows it.
+  let muxer = self.switch.connManager.selectMuxer(self.peer.peerId, dir)
+  muxer.connection.observedAddr = address
+
 suite "AutonatV2 verifier":
   teardown:
     checkTrackers()
@@ -227,6 +270,22 @@ suite "AutonatV2 verifier":
       (await pair.verifier.verify(ma("/ip4/1.2.3.4/tcp/1"))).isNone()
       pair.client.dials == 0
 
+  asyncTest "a peer which dialed us is not asked when we dialed it too":
+    let pair = makePair(Reachable)
+
+    await pair.start()
+    defer:
+      await pair.stop()
+    await pair.peer.connect(pair.switch)
+    await pair.switch.connect(
+      pair.peer.peerId, pair.peer.peerAddrs, reuseConnection = false
+    )
+
+    check:
+      pair.switch.connectedPeers(Direction.Out) == @[pair.peer.peerId]
+      (await pair.verifier.verify(ma("/ip4/1.2.3.4/tcp/1"))).isNone()
+      pair.client.dials == 0
+
   asyncTest "a peer without the AutoNAT server is not asked":
     let
       pair = makePair(Reachable)
@@ -240,6 +299,209 @@ suite "AutonatV2 verifier":
     check:
       (await pair.verifier.verify(ma("/ip4/1.2.3.4/tcp/1"))).isNone()
       pair.client.dials == 0
+
+  asyncTest "a peer with an open QUIC connection is not asked about a QUIC address":
+    let pair = makePair(Reachable, address = QuicAutoAddress)
+    await pair.start()
+    defer:
+      await pair.stop()
+    await pair.dialPeer()
+
+    let
+      asksQuicV1 = await pair.asksPeer(ma("/ip4/1.2.3.4/udp/1/quic-v1"))
+      asksQuic = await pair.asksPeer(ma("/dns4/example.com/udp/1/quic"))
+      asksTcp = await pair.asksPeer(ma("/ip4/1.2.3.4/tcp/1"))
+    check:
+      not asksQuicV1
+      not asksQuic
+      asksTcp
+
+  asyncTest "a peer dialed from the TCP listen port is not asked about a TCP address":
+    for (reachability, fromListenPort) in [(Unknown, false), (NotReachable, true)]:
+      let pair = makePair(Reachable, expectedDials = 3, address = TcpAutoAddress)
+      await pair.start()
+      defer:
+        await pair.stop()
+      # TCP dials from its listen port while the node is not reachable
+      pair.switch.transports[0].networkReachability = reachability
+      await pair.dialPeer()
+
+      let
+        asksTcp = await pair.asksPeer(ma("/ip4/1.2.3.4/tcp/1"))
+        asksWs = await pair.asksPeer(ma("/ip4/1.2.3.4/tcp/1/ws"))
+        asksQuic = await pair.asksPeer(ma("/ip4/1.2.3.4/udp/1/quic-v1"))
+      check:
+        asksTcp == not fromListenPort
+        asksWs == not fromListenPort
+        asksQuic
+
+  asyncTest "by default a peer with a pinhole is asked when there is no other peer":
+    for (address, testAddr) in [
+      (QuicAutoAddress, ma("/ip4/1.2.3.4/udp/1/quic-v1")),
+      (TcpAutoAddress, ma("/ip4/1.2.3.4/tcp/1")),
+    ]:
+      checkpoint $testAddr
+      let pair = makeDefaultPair(Reachable, address = address)
+      await pair.start()
+      defer:
+        await pair.stop()
+      pair.switch.transports[0].networkReachability = NotReachable
+      await pair.dialPeer()
+      check:
+        pair.switch.hasPinhole(pair.peer.peerId, testAddr)
+        (await pair.verifier.verify(testAddr)) == AddrState.Confirmed
+
+  asyncTest "a peer without a pinhole is asked before the peers with one":
+    const Rounds = 8
+    for strict in [false, true]:
+      checkpoint "skipPinholePeers " & $strict
+      let
+        asksPerRound = if strict: 1 else: 3
+        dials = Rounds * asksPerRound
+        pair =
+          if strict:
+            makePair(
+              NotReachable,
+              expectedDials = dials,
+              address = TcpAutoAddress,
+              skipPinholePeers = true,
+            )
+          else:
+            makeDefaultPair(
+              NotReachable, expectedDials = dials, address = TcpAutoAddress
+            )
+        second = makeStandardSwitchBuilder(TcpAutoAddress).withAutonatV2Server().build()
+        direct = makeStandardSwitchBuilder(TcpAutoAddress).withAutonatV2Server().build()
+      await allFuturesRaising(pair.start(), second.start(), direct.start())
+      defer:
+        await allFuturesRaising(pair.stop(), second.stop(), direct.stop())
+
+      # TCP dials from its listen port while the node is not reachable
+      pair.switch.transports[0].networkReachability = NotReachable
+      await pair.dialPeer()
+      await pair.switch.connect(second)
+      pair.switch.transports[0].networkReachability = Unknown
+      await pair.switch.connect(direct)
+
+      # The peers with a pinhole have a random order, so one round proves little.
+      for _ in 0 ..< Rounds:
+        pair.client.peers.setLen(0)
+        let state = await pair.verifier.verify(ma("/ip4/1.2.3.4/tcp/1"))
+        check:
+          pair.client.peers.len == asksPerRound
+          pair.client.peers[0] == direct.peerId
+          state.isSome() == not strict
+
+  asyncTest "a peer dialed at an address without a public IP is not asked":
+    let
+      pair = makePair(Reachable)
+      wildcard = @[ma("/ip4/0.0.0.0/tcp/4001")]
+      loopback = @[ma("/ip4/127.0.0.1/tcp/4001"), ma("/ip6/::1/tcp/4001")]
+      lan = loopback & @[ma("/ip4/192.168.1.2/tcp/4001")]
+    await pair.start()
+    defer:
+      await pair.stop()
+    await pair.dialPeer()
+
+    for (boundAddrs, remote, asked) in [
+      (wildcard, "/ip4/192.168.1.5/tcp/4001", false),
+      (wildcard, "/ip4/127.0.0.1/tcp/4001", false),
+      (wildcard, "/ip4/100.64.0.5/udp/4001/quic-v1", false),
+      (wildcard, "/ip6/fd00::5/tcp/4001", false),
+      (wildcard, "/ip6/::ffff:192.168.1.5/tcp/4001", false),
+      (wildcard, "/ip6/::ffff:8.8.8.8/tcp/4001", true),
+      (wildcard, "/ip4/8.8.8.8/tcp/4001", true),
+      (wildcard, "/memorytransport/peer", false),
+      (wildcard, "", false),
+      (lan, "/ip4/192.168.1.5/tcp/4001", false),
+      (loopback, "/ip4/192.168.1.5/tcp/4001", true),
+    ]:
+      checkpoint "listens on " & $boundAddrs & ", peer at " & remote
+      pair.switch.addressManager.setBoundAddrs(boundAddrs)
+      pair.setRemoteAddr(
+        Direction.Out,
+        if remote.len > 0:
+          Opt.some(ma(remote))
+        else:
+          Opt.none(MultiAddress),
+      )
+      let asks = await pair.asksPeer(ma("/ip4/1.2.3.4/tcp/1"))
+      check asks == asked
+
+  asyncTest "a peer in the local network is skipped unless skipLanPeers is false":
+    let pair = makePair(Reachable)
+    await pair.start()
+    defer:
+      await pair.stop()
+    await pair.dialPeer()
+    pair.switch.addressManager.setBoundAddrs(@[ma("/ip4/0.0.0.0/tcp/4001")])
+    pair.setRemoteAddr(Direction.Out, Opt.some(ma("/ip4/192.168.1.5/tcp/4001")))
+
+    let
+      asksPublic = await pair.asksPeer(ma("/ip4/1.2.3.4/tcp/1"))
+      asksPrivate = await pair.asksPeer(ma("/ip4/192.168.1.2/tcp/1"))
+    check:
+      not asksPublic
+      not asksPrivate
+
+    let lanPair = makePair(Reachable, skipLanPeers = false)
+    await lanPair.start()
+    defer:
+      await lanPair.stop()
+    await lanPair.dialPeer()
+    lanPair.switch.addressManager.setBoundAddrs(@[ma("/ip4/0.0.0.0/tcp/4001")])
+    lanPair.setRemoteAddr(Direction.Out, Opt.some(ma("/ip4/192.168.1.5/tcp/4001")))
+    check await lanPair.asksPeer(ma("/ip4/192.168.1.2/tcp/1"))
+
+  asyncTest "a node without a bound address finds a peer in its local network":
+    let pair = makePair(Reachable)
+    await pair.start()
+    defer:
+      await pair.stop()
+    await pair.dialPeer()
+    pair.switch.addressManager.setBoundAddrs(@[])
+
+    for (remote, local) in [
+      ("/ip4/192.168.1.5/tcp/4001", true),
+      ("/ip6/::ffff:192.168.1.5/tcp/4001", true),
+      ("/ip4/224.0.0.1/tcp/4001", true),
+      ("/ip4/240.0.0.1/tcp/4001", true),
+      ("/ip6/ff0e::1/tcp/4001", true),
+      ("/ip6/fec0::1/tcp/4001", true),
+      ("/ip6/2002:c0a8:105::1/tcp/4001", true),
+      ("/ip6/64:ff9b::c0a8:105/tcp/4001", true),
+      ("/ip6/::808:808/tcp/4001", true),
+      ("/ip4/8.8.8.8/tcp/4001", false),
+      ("/ip6/::ffff:8.8.8.8/tcp/4001", false),
+      ("/ip6/2606:4700::1/tcp/4001", false),
+    ]:
+      checkpoint remote
+      pair.setRemoteAddr(Direction.Out, Opt.some(ma(remote)))
+      check pair.switch.isInLocalNetwork(pair.peer.peerId) == local
+
+  asyncTest "only the address that this node dialed shows a local network":
+    let
+      pair = makePair(Reachable)
+      publicAddr = Opt.some(ma("/ip4/8.8.8.8/tcp/4001"))
+      privateAddr = Opt.some(ma("/ip4/172.17.0.1/tcp/4001"))
+    await pair.start()
+    defer:
+      await pair.stop()
+    pair.switch.addressManager.setBoundAddrs(@[ma("/ip4/0.0.0.0/tcp/4001")])
+
+    await pair.peer.connect(pair.switch)
+    pair.setRemoteAddr(Direction.In, privateAddr)
+    check not pair.switch.isInLocalNetwork(pair.peer.peerId)
+
+    await pair.switch.connect(
+      pair.peer.peerId, pair.peer.peerAddrs, reuseConnection = false
+    )
+    pair.setRemoteAddr(Direction.Out, publicAddr)
+    check not pair.switch.isInLocalNetwork(pair.peer.peerId)
+
+    pair.setRemoteAddr(Direction.In, publicAddr)
+    pair.setRemoteAddr(Direction.Out, privateAddr)
+    check pair.switch.isInLocalNetwork(pair.peer.peerId)
 
   asyncTest "a negative quorum requires three distinct conclusive replies":
     let
@@ -370,7 +632,7 @@ suite "AutonatV2 verifier quorum":
   asyncTest "a public IPv4 address or a public IPv6 /56 is one group":
     let
       network = await startVoters(2)
-      verifier = network.makeVerifier(quorum = 2)
+      verifier = network.makeVerifier(quorum = 2, skipLanPeers = false)
     defer:
       await network.stop()
 

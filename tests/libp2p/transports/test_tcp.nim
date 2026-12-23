@@ -13,6 +13,7 @@ import
     upgrademngrs/upgrade,
     multiaddress,
     multicodec,
+    wire,
     muxers/muxer,
     muxers/mplex/mplex,
     muxers/yamux/yamux,
@@ -78,6 +79,29 @@ suite "TCP transport":
   upgradeCancellationTransportTest(tcpTransProvider, addressIP4)
   # tcp specific tests
   tcpTests()
+
+  asyncTest "ephemeral dial does not use the listen port of an unreachable node":
+    let
+      client = tcpTransProvider()
+      server = tcpTransProvider()
+    await client.start(@[ma(addressIP4)])
+    await server.start(@[ma(addressIP4)])
+    defer:
+      await allFutures(client.stop(), server.stop())
+    client.networkReachability = NetworkReachability.NotReachable
+
+    let listenPort = initTAddress(client.addrs[0]).get().port
+    for ephemeral in [false, true, true]:
+      let acceptFut = server.accept()
+      let conn =
+        if ephemeral:
+          await client.dialEphemeral("", server.addrs[0])
+        else:
+          await client.dial("", server.addrs[0])
+      let remote = await acceptFut
+      let dialPort = initTAddress(remote.observedAddr.get()).get().port
+      check (dialPort == listenPort) == not ephemeral
+      await allFutures(conn.close(), remote.close())
 
 suite "TCP transport: NotReachable dial":
   teardown:

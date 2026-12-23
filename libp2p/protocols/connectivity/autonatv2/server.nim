@@ -48,6 +48,10 @@ type DialBackConn = object
   mux: Muxer
   stream: Stream
 
+proc close(self: DialBackConn) {.async: (raises: []).} =
+  await noCancel self.stream.close()
+  await noCancel self.mux.close()
+
 proc new*(
     T: typedesc[AutonatV2Config],
     dialTimeout: Duration = DefaultDialTimeout,
@@ -181,10 +185,14 @@ proc forceNewConnection(
     self: AutonatV2, pid: PeerId, addrs: seq[MultiAddress]
 ): Future[Opt[DialBackConn]] {.async: (raises: [CancelledError]).} =
   ## Bypasses connManager to force a new connection to ``pid``
-  ## instead of reusing a preexistent one
+  ## instead of reusing a preexistent one.
+  ## The NAT of ``pid`` can let in a dial from a socket that ``pid`` already sends
+  ## packets to. So the dial back uses a new socket, or else it can show a false
+  ## reachability.
   var mux: Muxer
   try:
-    mux = await self.switch.dialer.dialAndUpgrade(Opt.some(pid), addrs)
+    mux =
+      await self.switch.dialer.dialAndUpgrade(Opt.some(pid), addrs, ephemeral = true)
     if mux.isNil():
       return Opt.none(DialBackConn)
     return Opt.some(
@@ -210,13 +218,28 @@ proc selectDialAddr(self: AutonatV2, addrs: seq[MultiAddress]): Opt[AddrIdx] =
       return Opt.some(i.AddrIdx)
   Opt.none(AddrIdx)
 
+proc closeAbandoned(
+    dialFut: Future[Opt[DialBackConn]].Raising([CancelledError])
+) {.async: (raises: []).} =
+  ## Ends a dial back that the server gave up, and closes its connection.
+  ## The dial can complete at the same time as its timeout or its cancel.
+  await noCancel dialFut.cancelAndWait()
+  if dialFut.completed():
+    dialFut.value().ifValue(conn):
+      await noCancel conn.close()
+
 proc dialBackConnection(
     self: AutonatV2, pid: PeerId, ma: MultiAddress
 ): Future[Opt[DialBackConn]] {.async: (raises: [CancelledError]).} =
   trace "Trying to dial", address = ma
+  let dialFut = self.forceNewConnection(pid, @[ma])
   try:
-    await self.forceNewConnection(pid, @[ma]).wait(self.config.dialTimeout)
+    await dialFut.wait(self.config.dialTimeout)
+  except CancelledError as exc:
+    await noCancel dialFut.closeAbandoned()
+    raise exc
   except AsyncTimeoutError:
+    await noCancel dialFut.closeAbandoned()
     trace "Dial timed out", timeout = self.config.dialTimeout
     Opt.none(DialBackConn)
 
@@ -276,8 +299,7 @@ proc handleDialRequest(
     )
     return
   defer:
-    await dialBack.stream.close()
-    await dialBack.mux.close()
+    await noCancel dialBack.close()
 
   trace "Sending DialBack",
     nonce = req.nonce, addrIdx = addrIdx, addr = req.addrs[addrIdx]

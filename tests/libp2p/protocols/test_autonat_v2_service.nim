@@ -19,14 +19,12 @@ import
     protocols/connectivity/autonatv2/mockclient,
     utils/future,
   ]
-import ../../tools/[unittest, futures, crypto, lifecycle, multiaddress]
+import ../../tools/[unittest, futures, crypto, lifecycle, multiaddress, switch_builder]
 
 const VerifyInterval = 50.milliseconds
 
 proc createSwitch(
-    minCount = DefaultObservedAddrMinCount,
-    relay: Relay = nil,
-    address = TcpWildcardAddress,
+    minCount = DefaultObservedAddrMinCount, relay: Relay = nil, address = TcpAutoAddress
 ): Switch =
   return SwitchBuilder
     .new()
@@ -391,6 +389,66 @@ suite "AutonatV2 Service":
 
     checkUntilTimeout:
       service.networkReachability == Reachable
+
+  asyncTest "a skipped peer is asked when the config turns its filter off":
+    proc isVerified(
+        address: MultiAddress,
+        config: AutonatV2ServiceConfig,
+        announced = newSeq[MultiAddress](),
+    ): Future[bool] {.async.} =
+      proc build(): Switch =
+        makeStandardSwitchBuilder(address)
+          .withWildcardResolver(false)
+          .withAddressManager(AddressManagerConfig(verifyInterval: VerifyInterval))
+          .withAutonatV2Server()
+          .build()
+
+      let
+        (service, client) = newService(Reachable, config = config)
+        switch = build()
+        peer = build()
+      if announced.len > 0:
+        switch.addressManager.addMapper(
+          proc(
+              listenAddrs: seq[MultiAddress]
+          ): Future[seq[MultiAddress]] {.async: (raises: [CancelledError]).} =
+            announced,
+          AddrSource.Announced,
+        )
+      await allFuturesRaising(startAutonatSwitch(switch, service), peer.start())
+      defer:
+        await allFuturesRaising(stopAutonatSwitch(switch, service), peer.stop())
+      await switch.connect(peer)
+
+      await sleepAsync(VerifyInterval * 4)
+      let verified = service.networkReachability == Reachable
+      check verified == (client.dials > 0)
+      return verified
+
+    let
+      public = @[ma("/ip4/1.2.3.4/tcp/4001")]
+      quicByDefault = isVerified(QuicAutoAddress, AutonatV2ServiceConfig.new())
+      quicWithFilter =
+        isVerified(QuicAutoAddress, AutonatV2ServiceConfig.new(skipPinholePeers = true))
+      lanByDefault =
+        isVerified(TcpWildcardAddress, AutonatV2ServiceConfig.new(), public)
+      lanWithoutFilter = isVerified(
+        TcpWildcardAddress, AutonatV2ServiceConfig.new(skipLanPeers = false), public
+      )
+      lanPrivateAddr = isVerified(TcpWildcardAddress, AutonatV2ServiceConfig.new())
+      lanPrivateWithoutFilter =
+        isVerified(TcpWildcardAddress, AutonatV2ServiceConfig.new(skipLanPeers = false))
+    await allFuturesRaising(
+      quicByDefault, quicWithFilter, lanByDefault, lanWithoutFilter, lanPrivateAddr,
+      lanPrivateWithoutFilter,
+    )
+    check:
+      quicByDefault.value()
+      not quicWithFilter.value()
+      not lanByDefault.value()
+      lanWithoutFilter.value()
+      not lanPrivateAddr.value()
+      lanPrivateWithoutFilter.value()
 
   asyncTest "a peer which dialed us triggers no verification":
     let
