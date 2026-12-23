@@ -168,6 +168,46 @@ suite "Connection Manager":
 
     await connMngr.stop()
 
+  asyncTest "select a muxer that is not upgrading":
+    let connMngr = newMaxTotal(maxConnsPerPeer = 2)
+    let outMux = makeMuxer(peerId, Direction.Out)
+    let inMux = makeMuxer(peerId)
+    outMux.upgrading = true
+    check (await connMngr.storeMuxer(outMux)).isOk()
+    check (await connMngr.storeMuxer(inMux)).isOk()
+
+    check connMngr.selectMuxer(peerId) == outMux
+    check connMngr.selectMuxer(peerId, skipUpgrading = true) == inMux
+    check connMngr.selectMuxer(peerId, Direction.Out) == outMux
+    check connMngr.selectMuxer(peerId, Direction.Out, skipUpgrading = true).isNil
+
+    inMux.upgrading = true
+    check connMngr.selectMuxer(peerId, skipUpgrading = true).isNil
+
+    outMux.upgrading = false
+    check connMngr.selectMuxer(peerId, skipUpgrading = true) == outMux
+
+    await connMngr.stop()
+
+  asyncTest "select skips closed and EOF muxers that are still stored":
+    let connMngr = newMaxTotal(maxConnsPerPeer = 2)
+    let outMux = makeMuxer(peerId, Direction.Out)
+    let inMux = makeMuxer(peerId)
+    check (await connMngr.storeMuxer(outMux)).isOk()
+    check (await connMngr.storeMuxer(inMux)).isOk()
+
+    outMux.connection.isEof = true
+    check connMngr.selectMuxer(peerId) == inMux
+    check connMngr.selectMuxer(peerId, Direction.Out).isNil
+
+    # No callback runs between the close and the checks, so the muxer stays stored.
+    let closing = inMux.close()
+    check inMux in connMngr
+    check connMngr.selectMuxer(peerId).isNil
+    await closing
+
+    await connMngr.stop()
+
   asyncTest "get muxed stream for peer":
     let connMngr = newMaxTotal()
 

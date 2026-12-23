@@ -357,8 +357,9 @@ proc triggerConnEvent*(
   var connEvents = newSeqOfCap[Future[void]](c.connEvents[event.kind].len)
   var outcome = "completed"
   try:
-    for h in c.connEvents[event.kind]:
-      connEvents.add(h(peerId, event))
+    for h in toSeq(c.connEvents[event.kind]):
+      if h in c.connEvents[event.kind]:
+        connEvents.add(h(peerId, event))
 
     checkFutures(await allFinished(connEvents))
   except CancelledError as exc:
@@ -419,8 +420,9 @@ proc triggerPeerEvents*(
   try:
     trace "Peer event callbacks started", peerId, event = $event.kind
 
-    for h in c.peerEvents[event.kind]:
-      peerEvents.add(h(peerId, event))
+    for h in toSeq(c.peerEvents[event.kind]):
+      if h in c.peerEvents[event.kind]:
+        peerEvents.add(h(peerId, event))
 
     checkFutures(await allFinished(peerEvents))
   except CancelledError as exc:
@@ -519,15 +521,19 @@ proc onClose(c: ConnManager, mux: Muxer) {.async: (raises: []).} =
       peerId, ConnEvent(kind: ConnEventKind.Disconnected)
     )
 
-proc selectMuxer*(c: ConnManager, peerId: PeerId, dir: Direction): Muxer =
-  ## Select a connection for the provided peer and direction
-  return c.muxerStore.selectMuxer(peerId, dir)
+proc selectMuxer*(
+    c: ConnManager, peerId: PeerId, dir: Direction, skipUpgrading = false
+): Muxer =
+  ## Select an open connection for the provided peer and direction.
+  ## `skipUpgrading` leaves out a connection that its own upgrade can still close.
+  return c.muxerStore.selectMuxer(peerId, dir, skipUpgrading)
 
-proc selectMuxer*(c: ConnManager, peerId: PeerId): Muxer =
-  ## Select a connection for the provided peer, giving priority to outgoing connections.
-  var mux = c.selectMuxer(peerId, Direction.Out)
+proc selectMuxer*(c: ConnManager, peerId: PeerId, skipUpgrading = false): Muxer =
+  ## Select an open connection for the provided peer, giving priority to outgoing ones.
+  ## `skipUpgrading` leaves out a connection that its own upgrade can still close.
+  var mux = c.selectMuxer(peerId, Direction.Out, skipUpgrading)
   if mux.isNil:
-    mux = c.selectMuxer(peerId, Direction.In)
+    mux = c.selectMuxer(peerId, Direction.In, skipUpgrading)
   if mux.isNil:
     trace "Connection not found", peerId
   return mux
