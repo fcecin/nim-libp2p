@@ -577,3 +577,16 @@ proc new*(
     cl.codecs.add(RelayV2HopCodec)
   cl.codecs.add(RelayV2StopCodec)
   cl
+
+method start*(cl: RelayClient) {.async: (raises: [CancelledError]).} =
+  if cl.canHop:
+    await procCall Relay(cl).start()
+  else:
+    # `Relay.start` sets a process-wide gauge to its number of reservations, here 0.
+    await procCall LPProtocol(cl).start()
+
+method stop*(cl: RelayClient) {.async: (raises: []).} =
+  if cl.canHop:
+    await procCall Relay(cl).stop()
+  else:
+    await procCall LPProtocol(cl).stop()
