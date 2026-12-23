@@ -42,6 +42,8 @@ const
   DefaultHeartbeatSleepTime* = 1
   MaxCircuit* = 128
   MaxCircuitPerPeer* = 16
+  DefaultHopReadTimeout* = chronos.seconds(10)
+    ## Maximum time to read the first message of a hop stream.
 
 logScope:
   topics = "libp2p relay"
@@ -70,6 +72,8 @@ type Relay* = ref object of LPProtocol
   reservationTTL*: times.Duration
   heartbeatSleepTime*: uint32
   limit*: Limit
+  hopReadTimeout*: chronos.Duration
+    ## A value of zero or less gives `DefaultHopReadTimeout`.
 
 # Relay V2
 
@@ -132,6 +136,13 @@ proc handleReserve(
       libp2p_relay_reservation_attempts.inc(labelValues = ["signing_error"])
       trace "error signing the voucher", pid
       return
+
+  # After the `Left` event of a peer, only the TTL removes its reservation.
+  if not r.switch.isNil() and not r.switch.isConnected(pid):
+    libp2p_relay_reservation_attempts.inc(labelValues = ["not_connected"])
+    trace "Reservation refused, peer is not connected", peerId = pid
+    await stream.reset()
+    return
 
   r.rsvp[pid] = expire
   libp2p_relay_reservations_active.set(r.rsvp.len.int64)
@@ -235,9 +246,19 @@ proc handleConnect(
 proc handleHopStreamV2*(
     r: Relay, stream: Stream
 ) {.async: (raises: [CancelledError, LPStreamError]).} =
-  let msg = HopMessage.decode(await stream.readLp(r.msgSize)).valueOr:
-    await sendHopStatus(stream, MalformedMessage)
-    return
+  let
+    timeout =
+      if r.hopReadTimeout > ZeroDuration: r.hopReadTimeout else: DefaultHopReadTimeout
+    request =
+      try:
+        await stream.readLp(r.msgSize).wait(timeout)
+      except AsyncTimeoutError:
+        trace "Hop message read timed out", peerId = stream.peerId, timeout
+        await stream.reset()
+        return
+    msg = HopMessage.decode(request).valueOr:
+      await sendHopStatus(stream, MalformedMessage)
+      return
   trace "relayv2 handle stream", hopMsg = msg
 
   if msg.msgType.isNone:
@@ -385,6 +406,7 @@ proc new*(
     maxCircuitPerPeer: int = MaxCircuitPerPeer,
     msgSize: int = RelayMsgSize,
     circuitRelayV1: bool = false,
+    hopReadTimeout: chronos.Duration = DefaultHopReadTimeout,
 ): T =
   let r = T(
     reservationTTL: clampReservationTTL(reservationTTL),
@@ -394,6 +416,7 @@ proc new*(
     maxCircuitPerPeer: maxCircuitPerPeer,
     msgSize: msgSize,
     isCircuitRelayV1: circuitRelayV1,
+    hopReadTimeout: hopReadTimeout,
   )
 
   proc handleStream(
