@@ -65,6 +65,29 @@ suite "IpAddr Utils":
     check not isGlobalIP(parseIpAddress("::1"))
     check not isGlobalIP(parseIpAddress("::"))
 
+  test "unmapIPv4 gives the address inside a mapped one":
+    for (ip, expected) in [
+      ("::ffff:1.2.3.4", "1.2.3.4"),
+      ("1.2.3.4", "1.2.3.4"),
+      ("2606:4700::1111", "2606:4700::1111"),
+      # the deprecated IPv4-compatible form is not a mapped address
+      ("::1.2.3.4", "::1.2.3.4"),
+    ]:
+      check unmapIPv4(parseIpAddress(ip)) == parseIpAddress(expected)
+
+  test "networkGroup is one IPv4 address or one IPv6 /56":
+    for (first, second, same) in [
+      ("1.2.3.4", "1.2.3.4", true),
+      ("1.2.3.4", "1.2.3.5", false),
+      ("1.2.3.4", "::ffff:1.2.3.4", true),
+      ("::ffff:1.2.3.4", "::ffff:1.2.3.5", false),
+      ("2606:4700:0:100::1", "2606:4700:0:1ff::2", true),
+      ("2606:4700:0:100::1", "2606:4700:0:200::1", false),
+    ]:
+      check (
+        networkGroup(parseIpAddress(first)) == networkGroup(parseIpAddress(second))
+      ) == same
+
   test "firstGlobalIP picks the first global address":
     let
       privateV4 = parseIpAddress("192.168.1.100")

@@ -17,7 +17,7 @@ import
   peerid,
   peeraddrpolicy,
   wire,
-  utils/[future, heartbeat, lock]
+  utils/[future, heartbeat, ipaddr, lock]
 import protocols/connectivity/autonat/types
 
 export NetworkReachability, peeraddrpolicy, address_types
@@ -33,6 +33,7 @@ const
   DefaultObservedAddrMinCount* = 4
   DefaultVerifyInterval* = 5.minutes
   DefaultVerifyTimeout* = 2.minutes
+  DefaultUnconfirmThreshold* = 1
   RefutedGuessRuns = 12
     ## The runs a refuted guess stays out. A wrong refutation heals after them.
 
@@ -62,6 +63,7 @@ type
     address*: MultiAddress
     sources*: set[AddrSource]
     state*: AddrState
+    consecutiveFailures: int ## since the last success of a confirmed address
 
   Verifier* = ref object of RootObj
     ## Tells the manager whether a remote peer reaches one candidate.
@@ -76,6 +78,10 @@ type
     verifyInterval*: Duration = DefaultVerifyInterval ## The time between two runs.
     verifyTimeout*: Duration = DefaultVerifyTimeout
       ## The time one run gets; it keeps the verdicts it already collected.
+    unconfirmThreshold*: Positive = DefaultUnconfirmThreshold
+      ## The failed verdicts in a row which end the `Confirmed` state.
+    announceUnverifiedAutonat*: bool = false
+      ## An `Autonat` guess is announced before its first verdict, also with a verifier.
 
   SourcedMapper = object
     mapper: AddressMapper
@@ -119,6 +125,8 @@ type
     verifyInterval: Duration
     verifyTimeout: Duration
     verifyFut: Future[void]
+    unconfirmThreshold: Positive
+    announceUnverifiedAutonat: bool
     reachabilityNotifyTail: Future[void].Raising([])
     reachabilityNotifyFuts: seq[Future[void].Raising([])]
     onReachabilityChange: ReachabilityChangeHandler
@@ -223,15 +231,7 @@ func observerGroup(observerAddr: MultiAddress): Opt[string] =
   ## are not, so one IPv4 address or one IPv6 /56 casts one vote.
   let ip = observerAddr.getIp().valueOr:
     return Opt.none(string)
-  case ip.family
-  of IpAddressFamily.IPv4:
-    Opt.some("ip4/" & $ip.address_v4[0 .. 3])
-  of IpAddressFamily.IPv6:
-    if ip.address_v6[0 .. 9] == [0'u8, 0, 0, 0, 0, 0, 0, 0, 0, 0] and
-        ip.address_v6[10 .. 11] == [0xff'u8, 0xff]:
-      Opt.some("ip4/" & $ip.address_v6[12 .. 15])
-    else:
-      Opt.some("ip6/" & $ip.address_v6[0 .. 6])
+  Opt.some(ip.networkGroup())
 
 func observationOutput(self: AddressManager): ObservationOutput
 
@@ -387,11 +387,15 @@ proc add*(
     self.invalidateState()
   return isNew
 
+proc setFailures(self: AddressManager, address: MultiAddress, count: int) =
+  self.candidates.mgetOrPut(address, AddrCandidate()).consecutiveFailures = count
+
 proc update*(
     self: AddressManager, address: MultiAddress, state: AddrState
 ): bool {.discardable.} =
   if address notin self.candidates:
     return false
+  self.setFailures(address, 0)
   if self.candidates.getOrDefault(address).state == state:
     return true
   self.candidates.mgetOrPut(address, AddrCandidate()).state = state
@@ -584,9 +588,10 @@ func isAnnounceable(self: AddressManager, address: MultiAddress): bool =
   of AddrState.Unverified:
     # The AutoNAT mappers rewrite listen addresses to the most observed IP, a
     # guess from observations like Identify. With a verifier it waits for the
-    # verdict; without one (AutoNAT v1) nothing would confirm it, so the vote does.
+    # verdict, unless the config announces it before. Without a verifier (AutoNAT
+    # v1) nothing would confirm it, so the vote does.
     let guesses =
-      if self.verifier.isNil():
+      if self.verifier.isNil() or self.announceUnverifiedAutonat:
         {AddrSource.Identify}
       else:
         {AddrSource.Identify, AddrSource.Autonat}
@@ -772,21 +777,27 @@ proc expireRefuted(self: AddressManager) =
     self.invalidateState()
 
 proc applyVerdict(self: AddressManager, address: MultiAddress, state: AddrState): bool =
-  ## True when the state changed. One random peer decides a verdict; later runs heal it.
+  ## True when the state changed. A wrong verdict heals in a later run.
   if address notin self.candidates:
     return false
 
   let candidate = self.candidates.getOrDefault(address)
+  if candidate.state == AddrState.Confirmed and state == AddrState.Unreachable:
+    let failures = candidate.consecutiveFailures + 1
+    if failures < self.unconfirmThreshold:
+      self.setFailures(address, failures)
+      trace "Confirmed address failed its verification",
+        address, failures, threshold = self.unconfirmThreshold
+      return false
+
   # a refuted guess is dropped, or an attacker could grow the table without cap
   if state == AddrState.Unreachable and candidate.sources == {AddrSource.Identify}:
     self.remove(address)
     self.rememberRefuted(address)
     return true
 
-  if candidate.state == state:
-    return false
   self.update(address, state)
-  true
+  candidate.state != state
 
 proc allowedByPolicy(self: AddressManager, address: MultiAddress): bool =
   ## The policy gates the dial requests too: a banned address never reaches a verifier.
@@ -828,7 +839,8 @@ proc verifyEach(
         trace "Address verification timed out", address, timeout = self.verifyTimeout
         break
 
-    if not self.started or self.shuttingDown or self.lifecycleId != lifecycleId:
+    if not self.started or self.shuttingDown or self.lifecycleId != lifecycleId or
+        self.verifier != verifier:
       return changed
     verified.inc()
     state.ifValue(verdict):
@@ -884,7 +896,10 @@ proc triggerVerification*(self: AddressManager) =
 
 proc `verifier=`*(self: AddressManager, verifier: Verifier) =
   ## The verifier is optional. Without one, every candidate stays `Unverified`.
+  ## The failures which the previous verifier found do not count for the new one.
   self.verifier = verifier
+  for candidate in self.candidates.mvalues:
+    candidate.consecutiveFailures = 0
   self.invalidateState()
   self.restartHeartbeat()
 
@@ -951,5 +966,7 @@ proc new*(
     minCount: max(config.minCount, 1),
     verifyInterval: max(config.verifyInterval, 1.milliseconds),
     verifyTimeout: max(config.verifyTimeout, 1.milliseconds),
+    unconfirmThreshold: config.unconfirmThreshold,
+    announceUnverifiedAutonat: config.announceUnverifiedAutonat,
   )
   manager
