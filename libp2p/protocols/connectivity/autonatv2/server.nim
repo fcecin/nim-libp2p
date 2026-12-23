@@ -257,7 +257,7 @@ proc handleDialRequest(
         self.config.amplificationAttackTimeout
       )
     except AsyncTimeoutError:
-      warn "Amplification attack prevention timed out",
+      debug "Amplification attack prevention timed out",
         peer = stream.peerId, timeout = self.config.amplificationAttackTimeout
       await stream.sendDialResponse(ResponseStatus.EDialRefused)
       return
