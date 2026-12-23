@@ -7,6 +7,8 @@ import chronos
 
 import ../../../stream/connection
 
+export connection.isRelayed
+
 type RelayConnection* = ref object of Connection
   stream*: Stream
   limitDuration*: uint32
@@ -53,6 +55,9 @@ method resetImpl*(self: RelayConnection): Future[void] {.async: (raises: []).} =
 
 method getWrapped*(self: RelayConnection): Connection =
   self.stream
+
+method isRelayConnection*(self: RelayConnection): bool =
+  true
 
 proc new*(
     T: typedesc[RelayConnection],

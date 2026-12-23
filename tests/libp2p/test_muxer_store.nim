@@ -8,9 +8,15 @@ import chronos, results
 import ../../libp2p/[muxer_store, muxers/muxer, stream/connection, peerinfo]
 import ../tools/unittest
 import ../tools/crypto
+import ../tools/stream
 
 template makeMuxer(name: untyped, pid: PeerId, dir: Direction = Direction.In) =
   let name = Muxer(connection: Connection.new(pid, dir))
+  defer:
+    await name.close()
+
+template makeRelayedMuxer(name: untyped, pid: PeerId, dir: Direction) =
+  let name = Muxer(connection: newRelayedConnection(pid, dir))
   defer:
     await name.close()
 
@@ -235,15 +241,17 @@ suite "MuxerStore":
 
   asyncTest "selectMuxer skips an upgrading muxer only on request":
     let store = MuxerStore.new()
-    makeMuxer(upgrading, pid)
     makeMuxer(ready, pid)
+    makeMuxer(upgrading, pid)
     upgrading.upgrading = true
 
     discard store.add(upgrading)
     check store.selectMuxer(pid, Direction.In) == upgrading
     check store.selectMuxer(pid, Direction.In, skipUpgrading = true) == nil
 
+    store.clear()
     discard store.add(ready)
+    discard store.add(upgrading)
     check store.selectMuxer(pid, Direction.In) == upgrading
     check store.selectMuxer(pid, Direction.In, skipUpgrading = true) == ready
 
@@ -265,6 +273,117 @@ suite "MuxerStore":
 
     discard store.add(open)
     check store.selectMuxer(pid, Direction.In) == open
+
+  asyncTest "selectMuxer returns a direct muxer before an older relayed one":
+    let store = MuxerStore.new()
+    makeRelayedMuxer(relayed, pid, Direction.Out)
+    makeMuxer(direct, pid, Direction.Out)
+
+    check:
+      store.add(relayed)
+      store.add(direct)
+      store.selectMuxer(pid, Direction.Out) == direct
+
+  asyncTest "selectMuxer returns a relayed muxer when only the other direction is direct":
+    let store = MuxerStore.new()
+    makeRelayedMuxer(relayedOut, pid, Direction.Out)
+    makeMuxer(directIn, pid, Direction.In)
+
+    check:
+      store.add(relayedOut)
+      store.add(directIn)
+      store.selectMuxer(pid, Direction.Out) == relayedOut
+      store.selectMuxer(pid, Direction.In) == directIn
+
+  asyncTest "selectMuxer returns the newest of the direct or of the relayed muxers":
+    let store = MuxerStore.new()
+    makeMuxer(direct1, pidA, Direction.Out)
+    makeMuxer(direct2, pidA, Direction.Out)
+    makeRelayedMuxer(relayed1, pidB, Direction.Out)
+    makeRelayedMuxer(relayed2, pidB, Direction.Out)
+
+    check:
+      store.add(direct1)
+      store.add(direct2)
+      store.add(relayed1)
+      store.add(relayed2)
+      store.selectMuxer(pidA, Direction.Out) == direct2
+      store.selectMuxer(pidB, Direction.Out) == relayed2
+
+  asyncTest "selectMuxer returns an open direct muxer before a newer relayed one":
+    let store = MuxerStore.new()
+    makeMuxer(direct, pid, Direction.Out)
+    makeRelayedMuxer(relayed, pid, Direction.Out)
+
+    check:
+      store.add(direct)
+      store.add(relayed)
+      store.selectMuxer(pid, Direction.Out) == direct
+
+  asyncTest "selectMuxer returns the newest muxer after the removal of an older one":
+    let store = MuxerStore.new()
+    makeMuxer(oldest, pid, Direction.Out)
+    makeMuxer(middle, pid, Direction.Out)
+    makeMuxer(newest, pid, Direction.Out)
+
+    check:
+      store.add(oldest)
+      store.add(middle)
+      store.add(newest)
+      store.remove(oldest)
+      store.selectMuxer(pid, Direction.Out) == newest
+
+  asyncTest "selectMuxer skips a closed direct muxer":
+    let store = MuxerStore.new()
+    makeRelayedMuxer(relayed, pid, Direction.Out)
+    makeMuxer(olderDirect, pid, Direction.Out)
+    makeMuxer(newerDirect, pid, Direction.Out)
+
+    check:
+      store.add(relayed)
+      store.add(olderDirect)
+      store.add(newerDirect)
+    await newerDirect.connection.close()
+    check store.selectMuxer(pid, Direction.Out) == olderDirect
+    await olderDirect.connection.close()
+    check store.selectMuxer(pid, Direction.Out) == relayed
+
+  asyncTest "selectMuxer skips a direct muxer at EOF":
+    let store = MuxerStore.new()
+    makeRelayedMuxer(relayed, pid, Direction.Out)
+    makeMuxer(olderDirect, pid, Direction.Out)
+    makeMuxer(newerDirect, pid, Direction.Out)
+
+    check:
+      store.add(relayed)
+      store.add(olderDirect)
+      store.add(newerDirect)
+    newerDirect.connection.isEof = true
+    check store.selectMuxer(pid, Direction.Out) == olderDirect
+    olderDirect.connection.isEof = true
+    check store.selectMuxer(pid, Direction.Out) == relayed
+
+  asyncTest "selectMuxer returns nil when all matching muxers are closed or at EOF":
+    let store = MuxerStore.new()
+    makeMuxer(closedDirect, pid, Direction.Out)
+    makeMuxer(eofDirect, pid, Direction.Out)
+    makeRelayedMuxer(closedRelayed, pid, Direction.Out)
+    makeRelayedMuxer(eofRelayed, pid, Direction.Out)
+    makeMuxer(openIn, pid, Direction.In)
+
+    check:
+      store.add(closedDirect)
+      store.add(eofDirect)
+      store.add(closedRelayed)
+      store.add(eofRelayed)
+      store.add(openIn)
+    await closedDirect.connection.close()
+    await closedRelayed.connection.close()
+    eofDirect.connection.isEof = true
+    eofRelayed.connection.isEof = true
+    check:
+      store.selectMuxer(pid, Direction.Out) == nil
+      store.selectMuxer(pid, Direction.In) == openIn
 
   asyncTest "getAll returns all muxers grouped by peer":
     let store = MuxerStore.new()

@@ -5,6 +5,7 @@
 
 import chronos
 import ../../../libp2p/[stream/connection, stream/bufferstream, stream/bridgestream]
+import ../../../libp2p/protocols/connectivity/relay/rconn
 import ../../tools/[stream, unittest]
 
 const RetireTimeout = 50.milliseconds
@@ -38,6 +39,21 @@ suite "Connection":
     check outer.getUnderlying() == transport
     transport.wrapped = nil
     check Connection(nil).getUnderlying() == nil
+
+  test "isRelayed finds a relay connection below other wrappers":
+    let relayed = RelayConnection(stream: Connection())
+    check:
+      relayed.isRelayed()
+      WrappedConnection(wrapped: relayed).isRelayed()
+
+  test "isRelayed is false when no wrapper is a relay connection":
+    let selfWrapped = WrappedConnection()
+    selfWrapped.wrapped = selfWrapped
+    check:
+      not Connection(nil).isRelayed()
+      not Connection().isRelayed()
+      not WrappedConnection(wrapped: Connection()).isRelayed()
+      not selfWrapped.isRelayed()
 
   asyncTest "close":
     var conn = BufferStream.new()

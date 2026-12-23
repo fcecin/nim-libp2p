@@ -525,18 +525,28 @@ proc selectMuxer*(
     c: ConnManager, peerId: PeerId, dir: Direction, skipUpgrading = false
 ): Muxer =
   ## Select an open connection for the provided peer and direction.
+  ## A direct connection comes before a relayed one.
+  ## In each of these groups, a newer connection comes before an older one.
   ## `skipUpgrading` leaves out a connection that its own upgrade can still close.
   return c.muxerStore.selectMuxer(peerId, dir, skipUpgrading)
 
 proc selectMuxer*(c: ConnManager, peerId: PeerId, skipUpgrading = false): Muxer =
-  ## Select an open connection for the provided peer, giving priority to outgoing ones.
+  ## Select an open connection for the provided peer.
+  ## A direct connection comes before a relayed one.
+  ## In each of these groups, an outgoing connection comes before an incoming one.
   ## `skipUpgrading` leaves out a connection that its own upgrade can still close.
-  var mux = c.selectMuxer(peerId, Direction.Out, skipUpgrading)
-  if mux.isNil:
-    mux = c.selectMuxer(peerId, Direction.In, skipUpgrading)
-  if mux.isNil:
+  var relayed: Muxer
+  for dir in [Direction.Out, Direction.In]:
+    let mux = c.selectMuxer(peerId, dir, skipUpgrading)
+    if mux.isNil:
+      continue
+    if not mux.connection.isRelayed():
+      return mux
+    if relayed.isNil:
+      relayed = mux
+  if relayed.isNil:
     trace "Connection not found", peerId
-  return mux
+  return relayed
 
 proc triggerTrim*(c: ConnManager) {.gcsafe, raises: [].}
 
