@@ -13,7 +13,8 @@
 ##   peer connect/disconnect, and enables
 ##   automatic broadcasting when peer info changes. Called by the switch after
 ##   it has been fully started.
-## - **stop**: Cleans up event handlers and cancels any pending broadcasts.
+## - **stop**: Cleans up event handlers, cancels any pending broadcasts and waits
+##   until they end.
 ##
 ## ### Broadcasting Behavior
 ##
@@ -45,6 +46,9 @@ export identify
 logScope:
   topics = "libp2p identify"
 
+const PushCloseTimeout = 5.seconds
+  ## Limit for each wait on the remote peer during a push.
+
 type
   PushSendFut = Future[void].Raising([CancelledError])
 
@@ -56,16 +60,45 @@ type
     connManager: ConnManager
     peerStore: PeerStore
     localPeerInfo: LocalPeerInfo
+    closeTimeout: Duration
     onIdentifiedHandler: PeerEventHandler
-    onLeftHandler: PeerEventHandler
+    onDisconnectedHandler: ConnEventHandler
     onPeerInfoUpdated: PeerInfoObserver
 
-proc new*(T: type IdentifyPusher, switch: Switch): T =
+proc new*(
+    T: type IdentifyPusher, switch: Switch, closeTimeout: Duration = PushCloseTimeout
+): T =
+  ## `closeTimeout` limits each wait on the remote peer during a push.
+  ## The protocol negotiation and the write of the message share one such limit.
   T(
     connManager: switch.connManager,
     peerStore: switch.peerStore,
     localPeerInfo: switch.localPeerInfo,
+    closeTimeout: closeTimeout,
   )
+
+proc closeAfterEof(
+    stream: Stream, timeout: Duration
+) {.async: (raises: [CancelledError]).} =
+  ## Half-closes `stream`, waits for the EOF of the remote peer, and then closes it.
+  ## If a wait exceeds `timeout`, the stream stays open and the caller must reset it.
+
+  # The `join` keeps a cancel away from the write of the half-close. On such a
+  # cancel, mplex closes the whole connection.
+  if not await stream.closeWrite().join().withTimeout(timeout):
+    return
+
+  var buf: array[1, byte]
+  let readFut = stream.readOnce(addr buf[0], buf.len)
+  try:
+    discard await readFut.withTimeout(timeout)
+  finally:
+    # The read writes to `buf`, so it must end before this proc does.
+    # A zero timeout returns at once and leaves the read running.
+    if not readFut.finished():
+      await noCancel readFut.cancelAndWait()
+  if stream.atEof():
+    await stream.close()
 
 proc sendOne(p: IdentifyPusher, peerId: PeerId) {.async: (raises: [CancelledError]).} =
   ## Sends an IdentifyPush message to a single peer.
@@ -77,18 +110,23 @@ proc sendOne(p: IdentifyPusher, peerId: PeerId) {.async: (raises: [CancelledErro
   if muxer.isNil:
     return
   var stream: Stream
-  var pushCompleted = false
   try:
     stream = await muxer.newStream()
     if stream.isNil:
       trace "could not open new stream", peerId
       return
 
-    if await MultistreamSelect.select(stream, IdentifyPushCodec):
-      await p.identifyPush.push(p.localPeerInfo.current(), stream)
-      pushCompleted = true
+    let
+      deadline = Moment.now() + p.closeTimeout
+      isSelected =
+        MultistreamSelect.select(stream, IdentifyPushCodec).awaitWithDeadline(deadline)
+    if isSelected:
+      p.identifyPush.push(p.localPeerInfo.current(), stream).awaitWithDeadline(deadline)
+      await stream.closeAfterEof(p.closeTimeout)
   except CancelledError as e:
     raise e
+  except AsyncTimeoutError as e:
+    trace "identify push timed out", err = e.msg, peerId
   except MuxerError as e:
     trace "failed to open stream for identify push", err = e.msg, peerId
   except MultiStreamError as e:
@@ -97,10 +135,11 @@ proc sendOne(p: IdentifyPusher, peerId: PeerId) {.async: (raises: [CancelledErro
     trace "stream error during identify push", err = e.msg, peerId
   finally:
     if not stream.isNil:
-      if pushCompleted:
-        await noCancel stream.closeWithEOF()
-      else:
-        await noCancel stream.reset()
+      # A closed stream ignores the reset. The reset has a limit because yamux
+      # writes it to the connection, and a stalled peer can block that write.
+      let resetFut = stream.reset()
+      if not await noCancel resetFut.withTimeout(p.closeTimeout):
+        await noCancel resetFut.cancelAndWait()
 
 proc broadcast(p: IdentifyPusher) =
   ## Send an IdentifyPush message with our current `localPeerInfo` to every
@@ -110,19 +149,27 @@ proc broadcast(p: IdentifyPusher) =
   if not p.started:
     return
 
+  # One pass before the loop.
+  # A pass for each peer has a quadratic cost.
+  p.ongoingSend.keepItIf(not it.finished())
   for peerId in p.pushPeers.toSeq():
-    let fut = p.sendOne(peerId)
-    p.ongoingSend.add(fut)
-    fut.addCallback proc(udata: pointer) =
-      let idx = p.ongoingSend.find(fut)
-      if idx >= 0:
-        p.ongoingSend.del(idx)
+    p.ongoingSend.add(p.sendOne(peerId))
+
+proc updatePushPeer(
+    p: IdentifyPusher, peerId: PeerId, protocols: openArray[ProtoCodec]
+) =
+  ## Tracks `peerId` only while it is connected and supports IdentifyPush.
+  ## The peer can disconnect before this call. No later event would then remove it.
+  if IdentifyPushCodec in protocols and peerId in p.connManager:
+    p.pushPeers.incl(peerId)
+  else:
+    p.pushPeers.excl(peerId)
 
 proc clearRuntime(p: IdentifyPusher) =
   ## Releases local handlers after they have been detached from the switch.
   p.onPeerInfoUpdated = nil
   p.onIdentifiedHandler = nil
-  p.onLeftHandler = nil
+  p.onDisconnectedHandler = nil
   p.identifyPush = nil
 
 proc initRuntime(p: IdentifyPusher) =
@@ -138,15 +185,15 @@ proc initRuntime(p: IdentifyPusher) =
   p.onIdentifiedHandler = proc(
       peerId: PeerId, _: PeerEvent
   ) {.async: (raises: [CancelledError]).} =
-    if IdentifyPushCodec in p.peerStore[ProtoBook][peerId]:
-      p.pushPeers.incl(peerId)
-    else:
-      p.pushPeers.excl(peerId)
+    p.updatePushPeer(peerId, p.peerStore[ProtoBook][peerId])
 
-  p.onLeftHandler = proc(
-      peerId: PeerId, _: PeerEvent
+  # `PeerEventKind.Left` is not sufficient here. A peer can send a push before its
+  # `Joined` event, and a peer that disconnects before `Joined` gets no `Left`.
+  p.onDisconnectedHandler = proc(
+      peerId: PeerId, _: ConnEvent
   ) {.async: (raises: [CancelledError]).} =
-    p.pushPeers.excl(peerId)
+    if peerId notin p.connManager:
+      p.pushPeers.excl(peerId)
 
   p.identifyPush = IdentifyPush.new(
     proc(info: IdentifyInfo) {.async.} =
@@ -154,10 +201,9 @@ proc initRuntime(p: IdentifyPusher) =
         return
 
       p.peerStore.updatePeerInfo(info)
-      if IdentifyPushCodec in info.protos:
-        p.pushPeers.incl(info.peerId)
-      else:
-        p.pushPeers.excl(info.peerId)
+      # A partial push can omit the protocols.
+      # The peer store keeps the known ones.
+      p.updatePushPeer(info.peerId, p.peerStore[ProtoBook][info.peerId])
   )
 
 method start*(
@@ -174,7 +220,7 @@ method start*(
     raise error.toException(LPError, "IdentifyPusher could not mount IdentifyPush")
   p.localPeerInfo.addObserver(p.onPeerInfoUpdated)
   p.connManager.addPeerEventHandler(p.onIdentifiedHandler, PeerEventKind.Identified)
-  p.connManager.addPeerEventHandler(p.onLeftHandler, PeerEventKind.Left)
+  p.connManager.addConnEventHandler(p.onDisconnectedHandler, ConnEventKind.Disconnected)
 
   p.started = true
   info "Identify push service started"
@@ -185,13 +231,16 @@ method stop*(p: IdentifyPusher, switch: Switch) {.async: (raises: [CancelledErro
     return
   p.started = false
 
-  p.connManager.removePeerEventHandler(p.onLeftHandler, PeerEventKind.Left)
+  p.connManager.removeConnEventHandler(
+    p.onDisconnectedHandler, ConnEventKind.Disconnected
+  )
   p.connManager.removePeerEventHandler(p.onIdentifiedHandler, PeerEventKind.Identified)
   p.localPeerInfo.removeObserver(p.onPeerInfoUpdated)
   discard switch.unmount(p.identifyPush)
   p.clearRuntime()
 
   p.pushPeers.clear()
-  await (move(p.ongoingSend)).cancelAndWait()
+  let pending = move(p.ongoingSend)
+  await pending.cancelAndWait()
 
   info "Identify push service stopped"

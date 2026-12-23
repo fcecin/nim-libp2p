@@ -141,6 +141,16 @@ suite "Future":
     check f1.completed()
     check f2.failed()
 
+  asyncTest "cancelAndWait evaluates its argument once":
+    let pending = newFuture[void]()
+    var tasks = @[pending]
+
+    await move(tasks).cancelAndWait()
+
+    check:
+      pending.cancelled()
+      tasks.len == 0
+
   asyncTest "allFuturesWaitOrTimeout completes all futures within timeout":
     proc work() {.async.} =
       await sleepAsync(10.milliseconds)

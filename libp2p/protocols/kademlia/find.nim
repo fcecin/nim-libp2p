@@ -704,8 +704,7 @@ proc iterativeLookup*(
         failed.inc()
     await kad.applyReplies(state, rtable, completed, onReply)
     # `dropDonePeers` already removed these from `pending`, so the `defer` above
-    # no longer covers them: they must be awaited to completion here. Bind first:
-    # `cancelAndWait` is a template that would evaluate the call more than once.
+    # no longer covers them: they must be awaited to completion here.
     let stale = state.dropDonePeers(pending)
     await noCancel stale.cancelAndWait()
 
