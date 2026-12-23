@@ -30,7 +30,7 @@ import
   dialer,
   address_manager,
   observedaddrmanager,
-  utils/future,
+  utils/[future, ipaddr],
   crypto/rng
 
 export
@@ -489,12 +489,8 @@ proc accept(s: Switch, transport: Transport) {.async: (raises: []).} =
       var observer = ""
       conn.observedAddr.ifValue(address):
         address.getIp().ifValue(ip):
-          case ip.family
-          of IpAddressFamily.IPv4:
-            observer = $ip.address_v4
-          of IpAddressFamily.IPv6:
-            # Rotating addresses within an IPv6 /56 must not bypass admission.
-            observer = $ip.address_v6[0 .. 6]
+          # Group IPv4 addresses and IPv6 /56 prefixes (including mapped IPv4).
+          observer = ip.networkGroup()
       # A relayed connection has no IP of its remote peer.
       # One shared budget keeps relayed handshakes from using all pending slots.
       if observer.len == 0 and conn.isRelayed():
