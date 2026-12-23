@@ -3,7 +3,7 @@
 
 {.push raises: [].}
 
-import times
+import sequtils, times
 import chronos, chronicles
 import
   ./relay,
@@ -13,8 +13,10 @@ import
   ../../../peerinfo,
   ../../../switch,
   ../../../multiaddress,
+  ../../../multicodec,
   ../../../stream/connection,
-  ../../../signed_envelope
+  ../../../signed_envelope,
+  ../../../wire
 
 logScope:
   topics = "libp2p relay"
@@ -61,7 +63,7 @@ type
 
   Rsvp* = object
     expire*: uint64 # required, Unix expiration time (UTC)
-    addrs*: seq[MultiAddress] # relay address for reserving peer
+    addrs*: seq[MultiAddress] # direct addresses of the relay, with its peer ID
     voucher*: Opt[Voucher] # optional, reservation voucher
     limitDuration*: uint32 # seconds
     limitData*: uint64 # bytes
@@ -117,7 +119,58 @@ proc handleRelayedConnect(
 
 const ReservationFailedCause* = "Reservation failed"
 
-proc toRsvp(msg: HopMessage, relayPeerId: PeerId): LPResult[Rsvp] =
+proc networkAddr(address: MultiAddress, relayPeerId: PeerId): Opt[MultiAddress] =
+  ## The part of `address` before `/p2p/<relayPeerId>`.
+  ## None if `address` has no network part, has a circuit or a different peer ID,
+  ## or does not end with the relay peer ID.
+  let relayPart = MultiAddress.init(multiCodec("p2p"), relayPeerId).valueOr:
+    return Opt.none(MultiAddress)
+  var
+    network: MultiAddress
+    hasRelayPart = false
+  for item in address:
+    let part = item.valueOr:
+      return Opt.none(MultiAddress)
+    if part == relayPart:
+      hasRelayPart = true
+    elif hasRelayPart or P2PPattern.match(part) or CircuitRelay.match(part):
+      return Opt.none(MultiAddress)
+    else:
+      network.append(part).isOkOr:
+        return Opt.none(MultiAddress)
+  if not hasRelayPart or network.isEmpty():
+    return Opt.none(MultiAddress)
+  Opt.some(network)
+
+proc filterReservationAddrs*(
+    addrs: openArray[MultiAddress], relayPeerId: PeerId, publicRelayOnly: bool = false
+): seq[MultiAddress] =
+  ## Keeps the addresses that go directly to `relayPeerId` and have its peer ID.
+  ## With `publicRelayOnly`, it keeps only public IP addresses and DNS names.
+  ## Without this limit, a public relay can send peers to hosts in their own networks.
+  proc isUsable(address: MultiAddress): bool =
+    let network = address.networkAddr(relayPeerId).valueOr:
+      return false
+    not publicRelayOnly or network.isPublicMA()
+
+  addrs.filterIt(it.isUsable())
+
+proc hasPublicRemote(stream: Stream): bool =
+  ## True if the remote peer of `stream` has a public IP address.
+  let
+    remoteAddr = stream.observedAddr.valueOr:
+      return false
+    remoteIp = remoteAddr.getIp().valueOr:
+      return false
+  var remote = initTAddress(remoteIp, Port(0))
+  # `isGlobal` is always false for the IPv6 form of an IPv4 address, `::ffff:a.b.c.d`.
+  if remote.isV4Mapped():
+    remote = remote.toIPv4()
+  remote.isGlobal()
+
+proc toRsvp(
+    msg: HopMessage, relayPeerId: PeerId, publicRelayOnly: bool = false
+): LPResult[Rsvp] =
   if msg.msgType != HopMessageType.Status:
     return err(RelayUnexpectedResponseCause)
   if msg.status != Ok:
@@ -135,9 +188,19 @@ proc toRsvp(msg: HopMessage, relayPeerId: PeerId): LPResult[Rsvp] =
   if expire > maxExpire:
     debug "Clamping relay reservation expiry", relayPeerId, expire, maxExpire
 
+  let addrs = reservation.addrs.filterReservationAddrs(relayPeerId, publicRelayOnly)
+  if addrs.len < reservation.addrs.len:
+    debug "Rejected addresses of a relay reservation",
+      relayPeerId,
+      rejected = reservation.addrs.len - addrs.len,
+      accepted = addrs.len,
+      publicRelayOnly
+  if addrs.len == 0:
+    return err("no usable relay address", ReservationFailedCause)
+
   var rsvp = Rsvp(
     expire: min(expire, maxExpire),
-    addrs: reservation.addrs,
+    addrs: addrs,
     limitDuration: msg.limit.get(Limit()).duration,
     limitData: msg.limit.get(Limit()).data,
   )
@@ -174,7 +237,7 @@ proc tryReserve*(
       trace "error writing or reading reservation message", err = e.msg
       return err(e)
 
-  msg.toRsvp(peerId)
+  msg.toRsvp(peerId, publicRelayOnly = stream.hasPublicRemote())
 
 proc reserve*(
     cl: RelayClient, peerId: PeerId, addrs: seq[MultiAddress] = @[]
