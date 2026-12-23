@@ -404,6 +404,9 @@ proc new*(
   proc handleStream(
       stream: Stream, proto: ProtoCodec
   ) {.async: (raises: [CancelledError]).} =
+    if not cl.started:
+      await stream.reset()
+      return
     defer:
       await stream.close()
 

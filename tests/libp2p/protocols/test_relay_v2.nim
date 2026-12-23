@@ -3,7 +3,7 @@
 
 {.used.}
 
-import bearssl, chronos, std/[importutils, tables, times], stew/byteutils
+import bearssl, chronos, std/[importutils, sets, tables, times], stew/byteutils
 import
   ../../../libp2p/[
     builders,
@@ -13,10 +13,15 @@ import
     protocols/connectivity/relay/utils,
     protocols/connectivity/relay/client,
     protocols/connectivity/relay/rconn,
+    protocols/connectivity/relay/relay_metrics,
     signed_envelope,
     peerid,
   ]
-import ../../tools/[unittest, crypto, switch_builder, multiaddress, bufferstream]
+import
+  ../../tools/[
+    unittest, crypto, switch_builder, multiaddress, bufferstream, lifecycle,
+    metrics_utils,
+  ]
 
 proc createSwitch(r: Relay = nil, useYamux: bool = false): Switch =
   var builder = makeStandardSwitchBuilder(TcpWildcardAddress).withCircuitRelay(r)
@@ -358,6 +363,16 @@ suite "Circuit Relay V2":
         rsvp.limitDuration == ldur
         rsvp.limitData == ldata
 
+    asyncTest "Restarted relay releases the reservation of a peer that disconnects":
+      await rv2.stop()
+      await rv2.start()
+      discard await cl1.reserve(rel.peerId, rel.peerAddrs)
+
+      await rel.disconnect(src1)
+
+      # `maxCircuit` is 1, so the relay refuses `cl2` while it keeps `cl1`.
+      discard await cl2.reserve(rel.peerId, rel.peerAddrs)
+
     asyncTest "Reservation ttl expires":
       await sleepAsync(chronos.timer.seconds(ttl + 1))
       rsvp = await cl1.reserve(rel.peerId, rel.peerAddrs)
@@ -396,6 +411,378 @@ suite "Circuit Relay V2":
         rsvp.limitData == ldata
       expect ReservationError:
         discard await cl1.reserve(src2.peerId, addrs)
+
+  suite "Disconnected handler":
+    asyncTeardown:
+      checkTrackers()
+
+    # All the relays of a process write the same gauge, and a `RelayClient` is a relay.
+    # So the peers here have no client, and a relay has no second heartbeat in a test.
+    const heartbeat = 3600'u32
+
+    proc reserveOn(peer, rel: Switch) {.async.} =
+      let stream = await peer.dial(rel, RelayV2HopCodec)
+      await stream.writeLp(
+        encode(HopMessage(msgType: Opt.some(HopMessageType.Reserve)))
+      )
+      let reply = HopMessage.decode(await stream.readLp(RelayMsgSize)).get()
+      await stream.close()
+      check reply.status == StatusV2.Ok
+
+    proc disconnectedHandlers(s: Switch): int =
+      privateAccess(ConnManager)
+      s.connManager.connEvents[ConnEventKind.Disconnected].len
+
+    proc nextDisconnect(s: Switch, peerId: PeerId): Future[void] =
+      ## Completes at the next `Disconnected` of `peerId`.
+      ## The relay handler came first and does not wait, so its work is complete then.
+      let done = newFuture[void]("nextDisconnect")
+      proc onDisconnected(
+          id: PeerId, event: ConnEvent
+      ) {.async: (raises: [CancelledError]).} =
+        if id == peerId and not done.finished():
+          done.complete()
+
+      s.addConnEventHandler(onDisconnected, ConnEventKind.Disconnected)
+      done
+
+    asyncTest "Stopped relay does not overwrite the gauge of an active relay":
+      let
+        active = Relay.new(heartbeatSleepTime = heartbeat)
+        stopped = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(active)
+        holder = createSwitch()
+        leaver = createSwitch()
+      stopped.setup(rel)
+      startAndDeferStop(@[rel, holder, leaver])
+      await stopped.start()
+      await stopped.stop()
+
+      for peer in [holder, leaver]:
+        await peer.connect(rel)
+        await peer.reserveOn(rel)
+      check metricValue(libp2p_relay_reservations_active) == 2
+
+      let left = rel.nextDisconnect(leaver.peerId)
+      await rel.disconnect(leaver)
+      await left
+      check metricValue(libp2p_relay_reservations_active) == 1
+
+    asyncTest "Reservation stays until the last connection of the peer closes":
+      privateAccess(Relay)
+      privateAccess(ConnManager)
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(relay)
+        holder = createSwitch()
+      for s in [rel, holder]:
+        s.connManager.maxConnsPerPeer = 2
+      startAndDeferStop(@[rel, holder])
+
+      let secondStored = newFuture[void]("secondStored")
+      proc onConnected(
+          peerId: PeerId, event: ConnEvent
+      ) {.async: (raises: [CancelledError]).} =
+        if rel.connManager.connCount(peerId) == 2 and not secondStored.finished():
+          secondStored.complete()
+
+      rel.addConnEventHandler(onConnected, ConnEventKind.Connected)
+      await holder.connect(rel)
+      await holder.connect(
+        rel.peerId, rel.peerAddrs, forceDial = true, reuseConnection = false
+      )
+      await secondStored
+      await holder.reserveOn(rel)
+
+      let muxers = rel.connManager.getConnections(holder.peerId).get()
+      check muxers.len == 2
+
+      let firstClosed = rel.nextDisconnect(holder.peerId)
+      await muxers[0].connection.close()
+      await firstClosed
+      check:
+        rel.isConnected(holder.peerId)
+        holder.peerId in relay.rsvp
+        metricValue(libp2p_relay_reservations_active) == 1
+
+      let lastClosed = rel.nextDisconnect(holder.peerId)
+      await muxers[1].connection.close()
+      await lastClosed
+      check:
+        not rel.isConnected(holder.peerId)
+        holder.peerId notin relay.rsvp
+        metricValue(libp2p_relay_reservations_active) == 0
+
+    asyncTest "Peer that disconnects before Joined loses its reservation":
+      privateAccess(Relay)
+      privateAccess(ConnManager)
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(relay)
+        leaver = createSwitch()
+        gate = newFuture[void]("gate")
+
+      # `Joined` comes after the `Connected` handlers, so this handler delays it.
+      proc holdJoined(
+          peerId: PeerId, event: ConnEvent
+      ) {.async: (raises: [CancelledError]).} =
+        try:
+          await gate
+        except CancelledError as exc:
+          raise exc
+        except CatchableError:
+          raiseAssert "the gate does not fail"
+
+      rel.addConnEventHandler(holdJoined, ConnEventKind.Connected)
+      startAndDeferStop(@[rel, leaver])
+      defer:
+        gate.complete()
+      await leaver.connect(rel)
+      await leaver.reserveOn(rel)
+      check:
+        leaver.peerId in relay.rsvp
+        leaver.peerId notin rel.connManager.joinedPeers
+
+      let left = rel.nextDisconnect(leaver.peerId)
+      await rel.disconnect(leaver)
+      await left
+      check:
+        leaver.peerId notin rel.connManager.joinedPeers
+        leaver.peerId notin relay.rsvp
+        metricValue(libp2p_relay_reservations_active) == 0
+
+    asyncTest "Stop removes the handler of each fresh relay from the switch":
+      let
+        rel = createSwitch()
+        before = rel.disconnectedHandlers()
+      for _ in 0 ..< 3:
+        let relay = Relay.new(heartbeatSleepTime = heartbeat)
+        relay.setup(rel)
+        await relay.start()
+        check rel.disconnectedHandlers() == before + 1
+        await relay.stop()
+        check rel.disconnectedHandlers() == before
+
+    asyncTest "Setup of a running relay moves the handler to the new switch":
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        first = createSwitch()
+        second = createSwitch()
+        before = first.disconnectedHandlers()
+      check second.disconnectedHandlers() == before
+
+      await relay.start()
+      relay.setup(first)
+      check first.disconnectedHandlers() == before + 1
+
+      relay.setup(second)
+      check:
+        first.disconnectedHandlers() == before
+        second.disconnectedHandlers() == before + 1
+
+      await relay.stop()
+      check second.disconnectedHandlers() == before
+
+    asyncTest "Setup adds no handler when the reservation loop does not run":
+      let
+        relay = RelayClient.new()
+        rel = createSwitch()
+        before = rel.disconnectedHandlers()
+      # A client that only sets `started` does not run the loop of the relay.
+      relay.started = true
+      relay.setup(rel)
+      check rel.disconnectedHandlers() == before
+
+    asyncTest "Start during a pending stop keeps one handler":
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch()
+        before = rel.disconnectedHandlers()
+      relay.setup(rel)
+      await relay.start()
+
+      let stopping = relay.stop()
+      check not stopping.finished()
+      await relay.start()
+      await stopping
+      check rel.disconnectedHandlers() == before + 1
+
+      await relay.stop()
+      check rel.disconnectedHandlers() == before
+
+    asyncTest "Handler of a peer that disconnects can stop the relay":
+      const otherReservations = 5
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch()
+        leaver = createSwitch()
+        stopped = newFuture[void]("stopped")
+
+      proc stopRelay(
+          peerId: PeerId, event: ConnEvent
+      ) {.async: (raises: [CancelledError]).} =
+        let stopping = relay.stop()
+        # The handler of `relay` comes next, and it must not change this value.
+        libp2p_relay_reservations_active.set(otherReservations)
+        await stopping
+        stopped.complete()
+
+      rel.addConnEventHandler(stopRelay, ConnEventKind.Disconnected)
+      startAndDeferStop(@[rel, leaver])
+      let before = rel.disconnectedHandlers()
+      relay.setup(rel)
+      await relay.start()
+      await leaver.connect(rel)
+
+      await rel.disconnect(leaver)
+      await stopped
+      check:
+        not relay.started
+        rel.disconnectedHandlers() == before
+        metricValue(libp2p_relay_reservations_active) == otherReservations
+
+  suite "Stop with active hops":
+    asyncTeardown:
+      checkTrackers()
+
+    const heartbeat = 3600'u32
+
+    proc mountDst(dst: Switch, codec: ProtoCodec, reply: seq[byte]): Future[void] =
+      ## Mount a destination that sends `reply` and holds the stream until it ends.
+      ## An empty `reply` keeps the relay in the handshake.
+      ## The result completes when the request of the relay arrives.
+      let
+        requested = newFuture[void]("requested")
+        proto = new LPProtocol
+      proto.codec = codec
+      proto.handler = proc(
+          stream: Stream, proto: ProtoCodec
+      ) {.async: (raises: [CancelledError]).} =
+        defer:
+          await stream.close()
+        try:
+          discard await stream.readLp(RelayMsgSize)
+          requested.complete()
+          if reply.len > 0:
+            await stream.writeLp(reply)
+          discard await stream.readLp(RelayMsgSize)
+        except LPStreamError:
+          discard # the relay closed the stream
+      dst.mount(proto)
+      requested
+
+    proc connectRequest(dst: Switch): seq[byte] =
+      encode(
+        HopMessage(
+          msgType: Opt.some(HopMessageType.Connect),
+          peer: Opt.some(Peer(peerId: Opt.some(dst.peerId))),
+        )
+      )
+
+    proc checkStopEndsHop(relay: Relay, srcStream: Stream) {.async.} =
+      privateAccess(Relay)
+      check relay.activeHops.len == 1
+      let hop = relay.activeHops[0]
+      check not hop.finished()
+
+      await relay.stop()
+      check:
+        hop.cancelled()
+        relay.activeHops.len == 0
+        relay.streamCount == 0
+        metricValue(libp2p_relay_circuits_active) == 0
+      for count in relay.peerCount.values:
+        check count == 0
+
+      expect LPStreamError:
+        discard await srcStream.readLp(RelayMsgSize)
+
+    asyncTest "Stop cancels a v2 circuit and waits for its handler":
+      privateAccess(Relay)
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(relay)
+        src = createSwitch()
+        dst = createSwitch()
+      discard dst.mountDst(
+        RelayV2StopCodec,
+        encode(
+          StopMessage(
+            msgType: Opt.some(StopMessageType.Status), status: Opt.some(StatusV2.Ok)
+          )
+        ),
+      )
+      startAndDeferStop(@[rel, src, dst])
+      await src.connect(rel)
+      await dst.connect(rel)
+      relay.rsvp[dst.peerId] = now().utc + 1.hours
+
+      let stream = await src.dial(rel, RelayV2HopCodec)
+      defer:
+        await stream.close()
+      await stream.writeLp(connectRequest(dst))
+      let reply = HopMessage.decode(await stream.readLp(RelayMsgSize)).get()
+      check:
+        reply.status == StatusV2.Ok
+        metricValue(libp2p_relay_circuits_active) == 1
+
+      await relay.checkStopEndsHop(stream)
+
+    asyncTest "Stop cancels a v2 handshake that waits for the destination":
+      privateAccess(Relay)
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(relay)
+        src = createSwitch()
+        dst = createSwitch()
+        requested = dst.mountDst(RelayV2StopCodec, @[])
+      startAndDeferStop(@[rel, src, dst])
+      await src.connect(rel)
+      await dst.connect(rel)
+      relay.rsvp[dst.peerId] = now().utc + 1.hours
+
+      let stream = await src.dial(rel, RelayV2HopCodec)
+      defer:
+        await stream.close()
+      await stream.writeLp(connectRequest(dst))
+      await requested
+
+      await relay.checkStopEndsHop(stream)
+
+    asyncTest "Stop cancels a v1 circuit and waits for its handler":
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat, circuitRelayV1 = true)
+        rel = createSwitch(relay)
+        src = createSwitch()
+        dst = createSwitch()
+      discard dst.mountDst(
+        RelayV1Codec,
+        encode(
+          RelayMessage(
+            msgType: Opt.some(RelayType.Status), status: Opt.some(StatusV1.Success)
+          )
+        ),
+      )
+      startAndDeferStop(@[rel, src, dst])
+      await src.connect(rel)
+      await dst.connect(rel)
+
+      let stream = await src.dial(rel, RelayV1Codec)
+      defer:
+        await stream.close()
+      await stream.writeLp(
+        encode(
+          RelayMessage(
+            msgType: Opt.some(RelayType.Hop),
+            srcPeer: Opt.some(RelayPeer(peerId: src.peerId, addrs: src.peerAddrs)),
+            dstPeer: Opt.some(RelayPeer(peerId: dst.peerId, addrs: dst.peerAddrs)),
+          )
+        )
+      )
+      let reply = RelayMessage.decode(await stream.readLp(RelayMsgSize)).get()
+      check reply.status == StatusV1.Success
+
+      await relay.checkStopEndsHop(stream)
 
   for (useYamux, muxName) in [(false, "Mplex"), (true, "Yamux")]:
     let (useYamux, muxName) = (useYamux, muxName) # capture loop vars for the closures
@@ -786,3 +1173,24 @@ suite "Circuit Relay V2":
           "testCAB4" == string.fromBytes(await connCAB.readLp(1024))
         await allFutures(connABC.close(), connBCA.close(), connCAB.close())
         await allFutures(switchA.stop(), switchB.stop(), switchC.stop())
+
+      asyncTest "Stopped RelayClient resets incoming STOP streams":
+        await rel.start()
+        await dst.start()
+        defer:
+          await allFutures(dst.stop(), rel.stop())
+
+        await dstCl.stop()
+        stream = await rel.dial(dst, RelayV2StopCodec)
+        defer:
+          await stream.close()
+        expect LPStreamError:
+          await stream.writeLp(
+            encode(
+              StopMessage(
+                msgType: Opt.some(StopMessageType.Connect),
+                peer: Opt.some(Peer(peerId: Opt.some(src.peerId))),
+              )
+            )
+          )
+          discard await stream.readLp(RelayMsgSize).wait(chronos.seconds(1))
