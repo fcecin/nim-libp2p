@@ -6,10 +6,13 @@
 import results, chronos, std/[sequtils, tables]
 import
   ../../libp2p/[connmanager, stream/connection, crypto/crypto, muxers/muxer, peerinfo]
-import ../tools/[unittest, compare, futures, crypto]
+import ../tools/[unittest, compare, futures, crypto, stream]
 
 proc makeMuxer(peerId: PeerId, dir: Direction = Direction.In): Muxer =
   return Muxer(connection: Connection.new(peerId, dir))
+
+proc makeRelayedMuxer(peerId: PeerId, dir: Direction): Muxer =
+  return Muxer(connection: newRelayedConnection(peerId, dir))
 
 type TestMuxer = ref object of Muxer
   peerId: PeerId
@@ -167,6 +170,90 @@ suite "Connection Manager":
     check inMux.connection.dir == Direction.In
 
     await connMngr.stop()
+
+  asyncTest "select an incoming direct connection before an outgoing relayed one":
+    let connMngr = newMaxTotal(maxConnsPerPeer = 2)
+
+    let relayedOut = makeRelayedMuxer(peerId, Direction.Out)
+    let directIn = makeMuxer(peerId, Direction.In)
+
+    check (await connMngr.storeMuxer(relayedOut)).isOk()
+    check (await connMngr.storeMuxer(directIn)).isOk()
+
+    check connMngr.selectMuxer(peerId) == directIn
+
+    await connMngr.stop()
+
+  asyncTest "select an outgoing direct connection before an older relayed one":
+    let connMngr = newMaxTotal(maxConnsPerPeer = 2)
+
+    let relayedOut = makeRelayedMuxer(peerId, Direction.Out)
+    let directOut = makeMuxer(peerId, Direction.Out)
+
+    check (await connMngr.storeMuxer(relayedOut)).isOk()
+    check (await connMngr.storeMuxer(directOut)).isOk()
+
+    check:
+      connMngr.selectMuxer(peerId, Direction.Out) == directOut
+      connMngr.selectMuxer(peerId) == directOut
+
+    await connMngr.stop()
+
+  asyncTest "select an outgoing direct connection before an incoming direct one":
+    let connMngr = newMaxTotal(maxConnsPerPeer = 2)
+
+    let directIn = makeMuxer(peerId, Direction.In)
+    let directOut = makeMuxer(peerId, Direction.Out)
+
+    check (await connMngr.storeMuxer(directIn)).isOk()
+    check (await connMngr.storeMuxer(directOut)).isOk()
+
+    check connMngr.selectMuxer(peerId) == directOut
+
+    await connMngr.stop()
+
+  asyncTest "select an outgoing relayed connection before an incoming relayed one":
+    let connMngr = newMaxTotal(maxConnsPerPeer = 2)
+
+    let relayedIn = makeRelayedMuxer(peerId, Direction.In)
+    let relayedOut = makeRelayedMuxer(peerId, Direction.Out)
+
+    check (await connMngr.storeMuxer(relayedIn)).isOk()
+    check (await connMngr.storeMuxer(relayedOut)).isOk()
+
+    check connMngr.selectMuxer(peerId) == relayedOut
+
+    await connMngr.stop()
+
+  asyncTest "select skips an outgoing direct connection that is closed or at EOF":
+    # Without a tick of the event loop, the manager still stores the closed muxer.
+    for closeIt in [true, false]:
+      for otherIsDirect in [true, false]:
+        let connMngr = newMaxTotal(maxConnsPerPeer = 2)
+        let directOut = makeMuxer(peerId, Direction.Out)
+        let other =
+          if otherIsDirect:
+            makeMuxer(peerId, Direction.In)
+          else:
+            makeRelayedMuxer(peerId, Direction.In)
+
+        check (await connMngr.storeMuxer(directOut)).isOk()
+        check (await connMngr.storeMuxer(other)).isOk()
+        check connMngr.selectMuxer(peerId) == directOut
+
+        var closing: Future[void]
+        if closeIt:
+          closing = directOut.connection.close()
+        else:
+          directOut.connection.isEof = true
+        check:
+          directOut in connMngr
+          connMngr.selectMuxer(peerId) == other
+          connMngr.selectMuxer(peerId, Direction.Out).isNil()
+
+        if closeIt:
+          await closing
+        await connMngr.stop()
 
   asyncTest "get muxed stream for peer":
     let connMngr = newMaxTotal()
