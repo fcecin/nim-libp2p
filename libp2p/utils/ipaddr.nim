@@ -21,9 +21,56 @@ proc isIPv4*(ip: IpAddress): bool =
 proc isIPv6*(ip: IpAddress): bool =
   ip.family == IpAddressFamily.IPv6
 
+func unmapIPv4*(ip: IpAddress): IpAddress =
+  ## Changes ``::ffff:a.b.c.d``, which is an IPv4 address in IPv6 form, to IPv4.
+  if ip.family == IpAddressFamily.IPv4:
+    return ip
+  const MappedPrefix = [0'u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+  for i, b in MappedPrefix:
+    if ip.address_v6[i] != b:
+      return ip
+  var unmapped = IpAddress(family: IpAddressFamily.IPv4)
+  for i in 0 ..< unmapped.address_v4.len:
+    unmapped.address_v4[i] = ip.address_v6[MappedPrefix.len + i]
+  unmapped
+
+func isReservedIPv4(ip: array[4, uint8]): bool =
+  ## Multicast ``224.0.0.0/4`` and reserved ``240.0.0.0/4``.
+  ip[0] >= 224
+
+func isReservedIPv6(ip: array[16, uint8]): bool =
+  ## Multicast, site-local, 6to4, NAT64 and IPv4-compatible addresses.
+  ## The last three contain an IPv4 address, which can be a private one.
+  const
+    Nat64Prefix = [0'u8, 0x64, 0xff, 0x9b]
+    CompatiblePrefix = default(array[12, uint8])
+  ip[0] == 0xff or # ff00::/8
+  (ip[0] == 0xfe and (ip[1] and 0xc0) == 0xc0) or # fec0::/10
+  (ip[0] == 0x20 and ip[1] == 0x02) or # 2002::/16
+  ip.toOpenArray(0, 3) == Nat64Prefix or # 64:ff9b::/96 and 64:ff9b:1::/48
+  ip.toOpenArray(0, 11) == CompatiblePrefix # ::/96
+
 proc isGlobalIP*(ip: IpAddress): bool {.raises: [].} =
   ## Globally routable address of either family, so an IPv6 ULA is not global.
-  initTAddress(ip, Port(0)).isGlobal()
+  ## An IPv4 address in IPv6 form gets the result of the IPv4 address.
+  let unmapped = ip.unmapIPv4()
+  let reserved =
+    case unmapped.family
+    of IpAddressFamily.IPv4:
+      unmapped.address_v4.isReservedIPv4()
+    of IpAddressFamily.IPv6:
+      unmapped.address_v6.isReservedIPv6()
+  not reserved and initTAddress(unmapped, Port(0)).isGlobal()
+
+func networkGroup*(ip: IpAddress): string =
+  ## What casts one vote, as in go-libp2p.
+  ## It is one IPv4 address, or one IPv6 /56, because one host can hold a full /56.
+  let host = ip.unmapIPv4()
+  case host.family
+  of IpAddressFamily.IPv4:
+    "ip4/" & $host.address_v4
+  of IpAddressFamily.IPv6:
+    "ip6/" & $host.address_v6[0 .. 6]
 
 proc primaryIPAddrTo(probe: IpAddress): Result[IpAddress, string] {.raises: [].} =
   ## Source address the routing table picks for ``probe``. No traffic is sent.

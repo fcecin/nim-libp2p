@@ -103,6 +103,8 @@ proc tryDial(
     debug "Dial timeout", err = exc.msg, addresses = addrs
     await stream.sendResponseError(DialError, "Dial timeout")
   finally:
+    # The dials keep their sockets until they end, so the permit covers that time too.
+    await noCancel futs.cancelAndWait()
     when compiles(autonat.sem.release2()):
       autonat.sem.release2()
     else:
@@ -110,7 +112,6 @@ proc tryDial(
         autonat.sem.release()
       except AsyncSemaphoreError:
         raiseAssert "semaphore released without acquire"
-    futs.cancelSoon()
 
 proc handleDial(autonat: Autonat, stream: Stream, msg: AutonatMsg): Future[void] =
   let dial = msg.dial.valueOr:

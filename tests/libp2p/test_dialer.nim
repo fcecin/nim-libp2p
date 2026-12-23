@@ -84,6 +84,41 @@ proc makeRankedDialer(src: Switch, transports: seq[Transport]): Dialer =
     src.peerId, src.connManager, src.peerStore, transports, src.ms, dialRanking = true
   )
 
+type LateTransport = ref object of Transport
+  ## Completes each dial and each upgrade, also when the dialer cancels it.
+  release: Future[void].Raising([CancelledError])
+  lateDial, lateUpgrade: bool
+  dialed: Connection
+  upgraded: Muxer
+
+method handles(self: LateTransport, address: MultiAddress): bool {.raises: [].} =
+  true
+
+method dial(
+    self: LateTransport,
+    hostname: string,
+    address: MultiAddress,
+    peerId: Opt[PeerId] = Opt.none(PeerId),
+    dir: Direction = Direction.Out,
+): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+  if self.lateDial:
+    await noCancel self.release
+  self.dialed
+
+method upgrade(
+    self: LateTransport, conn: RawConn, peerId: Opt[PeerId]
+): Future[Muxer] {.async: (raises: [CancelledError, LPError]).} =
+  if self.lateUpgrade:
+    await noCancel self.release
+  self.upgraded
+
+type ClosingMuxer = ref object of Muxer
+  closes: int
+
+method close(self: ClosingMuxer) {.async: (raises: []).} =
+  self.closes.inc()
+  await self.connection.close()
+
 proc makeDialer(
     transport: Transport,
     resolver: NameResolver,
@@ -1159,6 +1194,66 @@ suite "Dialer":
 
     expect DialFailedError:
       discard await dialer.tryDial(PeerId.random(), @[MemoryAutoAddress()])
+
+  asyncTest "only a probe asks the transport for a new socket":
+    let
+      peerId = PeerId.random()
+      addrs = makeTcpAddrs(2)
+    for dialRanking in [false, true]:
+      let
+        transport = FailingDialTransport.new(Upgrade(), rng(), handlesAny = true)
+        dialer = makeDialer(transport, nil, dialRanking)
+
+      expect DialFailedError:
+        await dialer.connect(peerId, addrs)
+      check:
+        transport.dialedAddrs == addrs
+        transport.ephemeralAddrs.len == 0
+
+      expect DialFailedError:
+        discard await dialer.tryDial(peerId, addrs)
+      check transport.ephemeralAddrs == addrs
+
+      let mux = await dialer.dialAndUpgrade(Opt.some(peerId), addrs, ephemeral = true)
+      check:
+        mux.isNil()
+        transport.ephemeralAddrs == addrs & addrs
+
+  asyncTest "A dial step that completes after the dialer gives up is closed":
+    for lateUpgrade in [false, true]:
+      for cancelled in [false, true]:
+        checkpoint "late upgrade " & $lateUpgrade & ", cancelled " & $cancelled
+        let
+          (conn, remote) = bridgedConnections()
+          muxer = ClosingMuxer(connection: conn)
+          transport = LateTransport(
+            release: Future[void].Raising([CancelledError]).init("late step"),
+            lateDial: not lateUpgrade,
+            lateUpgrade: lateUpgrade,
+            dialed: conn,
+            upgraded: muxer,
+          )
+          # A deadline in the past does not wait for the step.
+          deadline =
+            if cancelled:
+              Moment.now() + 1.hours
+            else:
+              Moment.now() - 1.seconds
+          dialFut = makeDialer(transport, nil).dialAndUpgrade(
+              Opt.some(PeerId.random()), "", makeTcpAddrs(1)[0], deadline = deadline
+            )
+        if cancelled:
+          dialFut.cancelSoon()
+        transport.release.complete()
+        await allFutures(dialFut)
+        let connected = dialFut.completed() and not dialFut.value().isNil()
+        if connected:
+          # The dialer can get the result of the step before the cancel.
+          await dialFut.value().close()
+        check:
+          conn.closed
+          muxer.closes == (if lateUpgrade or connected: 1 else: 0)
+        await remote.close()
 
 suite "MuxedUpgrade":
   asyncTest "upgrade raises UpgradeFailedError without secure managers":
