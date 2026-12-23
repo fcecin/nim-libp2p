@@ -367,6 +367,29 @@ suite "Circuit Relay V2":
         rsvp.limitDuration == ldur
         rsvp.limitData == ldata
 
+    asyncTest "hasReservation follows a reservation until disconnect or stop":
+      check:
+        rv2.hasReservation(src1.peerId)
+        not rv2.hasReservation(src2.peerId)
+
+      await rel.disconnect(src1)
+      check not rv2.hasReservation(src1.peerId)
+
+      discard await cl2.reserve(rel.peerId, rel.peerAddrs)
+      check rv2.hasReservation(src2.peerId)
+
+      await rv2.stop()
+      check not rv2.hasReservation(src2.peerId)
+
+    asyncTest "hasReservation keeps an expired reservation until the next cleanup":
+      privateAccess(Relay)
+      let holder = src1.peerId
+      rv2.rsvp[holder] = now().utc - 1.seconds
+
+      check rv2.hasReservation(holder)
+      checkUntilTimeout:
+        not rv2.hasReservation(holder)
+
     asyncTest "Connect to a circuit address without a destination peer id fails":
       let circuit = MultiAddress
         .init($rel.peerAddrs[0] & "/p2p/" & $rel.peerId & "/p2p-circuit")
