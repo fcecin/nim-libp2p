@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 # Copyright (c) Status Research & Development GmbH
 
-import net, chronicles, results, strutils
+import net, chronicles, results, sequtils, strutils
 import chronos
 
 import ../multiaddress, ../multicodec
@@ -21,9 +21,36 @@ proc isIPv4*(ip: IpAddress): bool =
 proc isIPv6*(ip: IpAddress): bool =
   ip.family == IpAddressFamily.IPv6
 
+func unmapIPv4*(ip: IpAddress): IpAddress =
+  ## The IPv4 address in an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`), or `ip`.
+  if ip.family == IpAddressFamily.IPv6:
+    let address = initTAddress(ip, Port(0))
+    if address.isV4Mapped():
+      return address.toIPv4().toIpAddress()
+  ip
+
 proc isGlobalIP*(ip: IpAddress): bool {.raises: [].} =
-  ## Globally routable address of either family, so an IPv6 ULA is not global.
-  initTAddress(ip, Port(0)).isGlobal()
+  ## True for a globally routable unicast address of either family.
+  ## An IPv4-mapped IPv6 address has the result of its IPv4 address.
+  let unmapped = ip.unmapIPv4()
+  if not initTAddress(unmapped, Port(0)).isGlobal():
+    return false
+
+  # `isGlobal` accepts the ranges below, but they are not global unicast.
+  case unmapped.family
+  of IpAddressFamily.IPv4:
+    # multicast (224.0.0.0/4) and reserved (240.0.0.0/4)
+    (unmapped.address_v4[0] and 0xe0'u8) != 0xe0'u8
+  of IpAddressFamily.IPv6:
+    let
+      b = unmapped.address_v6
+      isMulticast = b[0] == 0xff # ff00::/8
+      isSiteLocal = b[0] == 0xfe and (b[1] and 0xc0'u8) == 0xc0'u8 # fec0::/10
+      is6to4 = b[0] == 0x20 and b[1] == 0x02 # 2002::/16
+      # 64:ff9b::/96 and 64:ff9b:1::/48
+      isNat64 = b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b
+      isIPv4Compatible = b[0 .. 11].allIt(it == 0) # ::/96
+    not (isMulticast or isSiteLocal or is6to4 or isNat64 or isIPv4Compatible)
 
 proc primaryIPAddrTo(probe: IpAddress): Result[IpAddress, string] {.raises: [].} =
   ## Source address the routing table picks for ``probe``. No traffic is sent.

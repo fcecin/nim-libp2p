@@ -5,7 +5,7 @@
 
 import chronos, chronicles, times, tables, sequtils
 import ../logging
-import ../switch, ../protocols/connectivity/relay/[client, utils]
+import ../[multicodec, switch], ../protocols/connectivity/relay/[client, utils]
 
 logScope:
   topics = "libp2p auto-relay"
@@ -38,6 +38,9 @@ type
 proc isRunning*(self: AutoRelayService): bool =
   return self.running
 
+proc getAddresses*(self: AutoRelayService): seq[MultiAddress] =
+  concat(toSeq(self.relayAddresses.values))
+
 proc addressMapper(
     self: AutoRelayService, listenAddrs: seq[MultiAddress]
 ): Future[seq[MultiAddress]] {.async: (raises: []).} =
@@ -49,13 +52,17 @@ proc reserveAndUpdate(
 ) {.async: (raises: [CatchableError]).} =
   # CatchableError used to simplify raised errors here, as there could be 
   # many different errors raised but caller don't really care what is cause of error
+  let circuitPart = MultiAddress.init(multiCodec("p2p-circuit")).tryGet()
   while self.running:
     let rsvp = await self.client.reserve(relayPid).wait(ReservationTimeout)
     if not self.running:
       return
-    let
-      relayedAddr = rsvp.addrs.mapIt(MultiAddress.init($it & "/p2p-circuit").tryGet())
-      ttl = rsvp.expire.int64 - times.getTime().toUnix
+    var relayedAddr: seq[MultiAddress]
+    for address in rsvp.addrs:
+      # One address that is too long must not stop the full reservation.
+      address.concat(circuitPart).ifValue(circuitAddr):
+        relayedAddr.add(circuitAddr)
+    let ttl = rsvp.expire.int64 - times.getTime().toUnix
     if ttl <= 60:
       if self.lifetimeWarnings.allowLog():
         warn "Relay reservation lifetime too short", relayPid, ttl, minimumTtl = 61
@@ -199,6 +206,7 @@ proc shutdown(
   self.runner = nil
   self.peerAvailable.clear()
   self.relayPeers.clear()
+  let hadAddresses = self.getAddresses().len > 0
   self.relayAddresses.clear()
   self.backingOff.clear()
   switch.removePeerEventHandler(self.onIdentifiedHandler, Identified)
@@ -207,6 +215,9 @@ proc shutdown(
   self.onLeftHandler = nil
   switch.addressManager.removeMapper(self.addressMapper)
   self.addressMapper = nil
+  # Call the handler before the `await`, because a new `start` can run during it.
+  if hadAddresses and not self.onReservation.isNil():
+    self.onReservation(@[])
   await switch.refreshAddresses()
 
 method stop*(
@@ -214,8 +225,9 @@ method stop*(
 ) {.async: (raises: [CancelledError]).} =
   await noCancel self.shutdown(switch)
 
-proc getAddresses*(self: AutoRelayService): seq[MultiAddress] =
-  concat(toSeq(self.relayAddresses.values))
+func reservedRelayAddresses*(self: AutoRelayService): Table[PeerId, seq[MultiAddress]] =
+  ## The circuit addresses of this node, for each relay that gave a reservation.
+  self.relayAddresses
 
 proc new*(
     T: typedesc[AutoRelayService],

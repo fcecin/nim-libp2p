@@ -15,7 +15,9 @@ import
     protocols/connectivity/relay/client,
     services/autorelayservice,
     utils/future,
+    wire,
   ]
+import ../../stubs/relaystub
 import ../../tools/[unittest, crypto, switch_builder, multiaddress]
 
 proc createSwitch(r: Relay): Switch =
@@ -315,6 +317,134 @@ suite "Autorelay":
     checkUntilTimeout:
       autorelay.getAddresses().len == 0
       relayMAs.allIt(it notin switchClient.peerAddrs)
+
+  asyncTest "a relay without a usable address leaves its slot to a different relay":
+    privateAccess(AutoRelayService)
+    let
+      unusableRelay = createSwitch(nil)
+      otherPeerAddr = ma("/ip4/127.0.0.1/tcp/4001/p2p/" & $PeerId.random())
+      withdrawn = newFuture[void]()
+      reserved = newFuture[void]()
+    unusableRelay.mount(
+      HopStub.new(
+        proc(): seq[MultiAddress] =
+          @[otherPeerAddr]
+      )
+    )
+
+    proc onReservation(addresses: seq[MultiAddress]) =
+      if addresses.len == 0:
+        withdrawn.completeOnce()
+      else:
+        reserved.completeOnce()
+
+    switchRelay = createSwitch(Relay.new())
+    relayClient = RelayClient.new()
+    autorelay = AutoRelayService.new(1, relayClient, onReservation, rng())
+    switchClient = createSwitch(relayClient)
+    await allFutures(
+      startAutorelaySwitch(switchClient, autorelay),
+      unusableRelay.start(),
+      switchRelay.start(),
+    )
+    defer:
+      await allFutures(
+        stopAutorelaySwitch(switchClient, autorelay),
+        unusableRelay.stop(),
+        switchRelay.stop(),
+      )
+
+    await switchClient.connect(unusableRelay)
+    await withdrawn
+    check:
+      unusableRelay.peerId in autorelay.backingOff
+      autorelay.reservedRelayAddresses().len == 0
+
+    await switchClient.connect(switchRelay)
+    await reserved
+    check autorelay.reservedRelayAddresses() ==
+      {switchRelay.peerId: buildRelayMA(switchRelay, switchClient)}.toTable()
+
+  asyncTest "reservedRelayAddresses gives the addresses of each relay":
+    let
+      rel1 = createSwitch(Relay.new())
+      rel2 = createSwitch(Relay.new())
+    relayClient = RelayClient.new()
+    autorelay = AutoRelayService.new(2, relayClient, nil, rng())
+    switchClient = createSwitch(relayClient)
+    await allFutures(
+      startAutorelaySwitch(switchClient, autorelay), rel1.start(), rel2.start()
+    )
+    defer:
+      await allFutures(
+        stopAutorelaySwitch(switchClient, autorelay), rel1.stop(), rel2.stop()
+      )
+    check autorelay.reservedRelayAddresses().len == 0
+
+    let
+      addrs1 = buildRelayMA(rel1, switchClient)
+      addrs2 = buildRelayMA(rel2, switchClient)
+    await switchClient.connect(rel1)
+    await switchClient.connect(rel2)
+    checkUntilTimeout:
+      autorelay.reservedRelayAddresses() ==
+        {rel1.peerId: addrs1, rel2.peerId: addrs2}.toTable()
+
+    await switchClient.disconnect(rel1.peerId)
+    checkUntilTimeout:
+      autorelay.reservedRelayAddresses() == {rel2.peerId: addrs2}.toTable()
+
+    await autorelay.stop(switchClient)
+    check autorelay.reservedRelayAddresses().len == 0
+
+  asyncTest "a relay on a memory transport gives no reservation":
+    # Peers on other hosts cannot dial a memory address.
+    proc createMemorySwitch(r: Relay): Switch =
+      makeStandardSwitchBuilder(MemoryAutoAddress()).withCircuitRelay(r).build()
+
+    switchRelay = createMemorySwitch(Relay.new())
+    relayClient = RelayClient.new()
+    switchClient = createMemorySwitch(relayClient)
+    await allFutures(switchClient.start(), switchRelay.start())
+    defer:
+      await allFutures(switchClient.stop(), switchRelay.stop())
+
+    await switchClient.connect(switchRelay)
+    let rsvp = await relayClient.tryReserve(switchRelay.peerId)
+    check rsvp.isOfError(ReservationFailedCause)
+
+  asyncTest "stop tells the reservation handler that no address remains":
+    var reports: seq[seq[MultiAddress]]
+    let reserved = newFuture[void]()
+    proc onReservation(addresses: seq[MultiAddress]) =
+      reports.add(addresses)
+      if addresses.len > 0:
+        reserved.completeOnce()
+
+    switchRelay = createSwitch(Relay.new())
+    relayClient = RelayClient.new()
+    autorelay = AutoRelayService.new(1, relayClient, onReservation, rng())
+    switchClient = createSwitch(relayClient)
+    await allFutures(startAutorelaySwitch(switchClient, autorelay), switchRelay.start())
+    defer:
+      await allFutures(stopAutorelaySwitch(switchClient, autorelay), switchRelay.stop())
+
+    # An idle service has no address to remove.
+    await autorelay.stop(switchClient)
+    check reports.len == 0
+
+    await autorelay.start(switchClient)
+    await switchClient.connect(switchRelay)
+    await reserved
+    let relayMAs = buildRelayMA(switchRelay, switchClient)
+    check reports == @[relayMAs]
+
+    await autorelay.stop(switchClient)
+    check reports == @[relayMAs, newSeq[MultiAddress]()]
+
+    # A second stop has no effect.
+    await autorelay.stop(switchClient)
+    check reports.len == 2
 
   asyncTest "Three relays connections":
     type RelayReservationState = enum
