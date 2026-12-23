@@ -179,10 +179,14 @@ proc forceNewConnection(
     self: AutonatV2, pid: PeerId, addrs: seq[MultiAddress]
 ): Future[Opt[DialBackConn]] {.async: (raises: [CancelledError]).} =
   ## Bypasses connManager to force a new connection to ``pid``
-  ## instead of reusing a preexistent one
+  ## instead of reusing a preexistent one.
+  ## The NAT of ``pid`` can let in a dial from a socket that ``pid`` already sends
+  ## packets to. So the dial back uses a new socket, or else it can show a false
+  ## reachability.
   var mux: Muxer
   try:
-    mux = await self.switch.dialer.dialAndUpgrade(Opt.some(pid), addrs)
+    mux =
+      await self.switch.dialer.dialAndUpgrade(Opt.some(pid), addrs, ephemeral = true)
     if mux.isNil():
       return Opt.none(DialBackConn)
     return Opt.some(

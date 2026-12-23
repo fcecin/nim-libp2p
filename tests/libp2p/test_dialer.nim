@@ -1160,6 +1160,30 @@ suite "Dialer":
     expect DialFailedError:
       discard await dialer.tryDial(PeerId.random(), @[MemoryAutoAddress()])
 
+  asyncTest "only a probe asks the transport for a new socket":
+    let
+      peerId = PeerId.random()
+      addrs = makeTcpAddrs(2)
+    for dialRanking in [false, true]:
+      let
+        transport = FailingDialTransport.new(Upgrade(), rng(), handlesAny = true)
+        dialer = makeDialer(transport, nil, dialRanking)
+
+      expect DialFailedError:
+        await dialer.connect(peerId, addrs)
+      check:
+        transport.dialedAddrs == addrs
+        transport.ephemeralAddrs.len == 0
+
+      expect DialFailedError:
+        discard await dialer.tryDial(peerId, addrs)
+      check transport.ephemeralAddrs == addrs
+
+      let mux = await dialer.dialAndUpgrade(Opt.some(peerId), addrs, ephemeral = true)
+      check:
+        mux.isNil()
+        transport.ephemeralAddrs == addrs & addrs
+
 suite "MuxedUpgrade":
   asyncTest "upgrade raises UpgradeFailedError without secure managers":
     let (conn, remote) = bridgedConnections()

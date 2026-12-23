@@ -60,6 +60,8 @@ type
 
   QuicSession* = ref object of P2PConnection
     connection: QuicConnection
+    ownEndpoint: Opt[QuicEndpoint]
+      ## Set when no other connection uses the endpoint. It closes with the session.
     streams: HashSet[QuicStream]
     inTimeout: Duration
     outTimeout: Duration
@@ -204,6 +206,12 @@ method closeImpl*(stream: QuicStream) {.async: (raises: []).} =
   stream.session.streams.excl(stream)
   await procCall P2PConnection(stream).closeImpl()
 
+proc closeWait(endpoint: QuicEndpoint) {.async: (raises: []).} =
+  ## Each caller returns after the socket is closed. A second call of `stop`
+  ## returns immediately, also when the first call is still in progress.
+  await noCancel endpoint.stop()
+  await noCancel endpoint.datagramTransport().join()
+
 # Session
 method closed*(session: QuicSession): bool {.raises: [].} =
   procCall P2PConnection(session).isClosed or session.connection.isClosed
@@ -221,6 +229,8 @@ method close*(session: QuicSession) {.async: (raises: []).} =
   session.connection.close()
   when defined(libp2p_agents_metrics):
     session.untrackPeerIdentity()
+  session.ownEndpoint.ifValue(endpoint):
+    await endpoint.closeWait()
   await procCall P2PConnection(session).closeImpl()
 
 proc getStream(
@@ -368,6 +378,7 @@ type QuicTransport* = ref object of Transport
   acceptFuts: seq[QuicAcceptType]
   dialEndpoint4: Opt[QuicEndpoint]
   dialEndpoint6: Opt[QuicEndpoint]
+  ephemeralDials: seq[QuicEndpoint] ## The endpoints of the ephemeral dials in progress.
   privateKey: PrivateKey
   connections: HashSet[P2PConnection]
   rng: Rng
@@ -545,10 +556,17 @@ method stop*(transport: QuicTransport) {.async: (raises: []).} =
   else:
     warn "QUIC transport already stopped"
 
-  let futs = transport.connections.mapIt(it.close())
-  await noCancel allFutures(futs)
+  # An ephemeral dial that connects adds its session to `connections`.
+  # So these dials must end before the sessions close.
+  await noCancel allFutures(transport.ephemeralDials.mapIt(it.closeWait()))
 
-  await noCancel allFutures(transport.closeFuts)
+  # A dial from a shared endpoint can connect while these sessions close. Nothing
+  # here closes its session. So take both lists now, or else `stop` can wait forever.
+  let
+    sessionsClosed = allFutures(transport.connections.mapIt(it.close()))
+    cleanupsDone = allFutures(transport.closeFuts)
+  await noCancel sessionsClosed
+  await noCancel cleanupsDone
   transport.closeFuts = @[]
 
   var endpointStops: seq[Future[void]]
@@ -569,7 +587,10 @@ method stop*(transport: QuicTransport) {.async: (raises: []).} =
     info "QUIC transport stopped", addresses = transport.addrs
 
 proc wrapConnection(
-    transport: QuicTransport, connection: QuicConnection, transportDir: Direction
+    transport: QuicTransport,
+    connection: QuicConnection,
+    transportDir: Direction,
+    ownEndpoint = Opt.none(QuicEndpoint),
 ): LPResult[QuicSession] =
   let observedAddr = ?toMultiAddress(connection.remoteAddress())
   let localAddr = ?toMultiAddress(connection.localAddress())
@@ -578,6 +599,7 @@ proc wrapConnection(
     dir: transportDir,
     objName: "QuicSession",
     connection: connection,
+    ownEndpoint: ownEndpoint,
     observedAddr: Opt.some(observedAddr),
     localAddr: Opt.some(localAddr),
     inTimeout: transport.inTimeout,
@@ -710,6 +732,44 @@ proc holePunch(
     let delay = self.rng.rand(10, 200)
     await sleepAsync(delay.milliseconds)
 
+proc dialTAddress(
+    address: MultiAddress
+): TransportAddress {.raises: [QuicTransportDialError].} =
+  initTAddress(address).valueOr:
+    raise error.toException(
+      QuicTransportDialError,
+      "QuicTransport.dial called with invalid address " & $address,
+    )
+
+proc dialFrom(
+    self: QuicTransport,
+    endpoint: QuicEndpoint,
+    address: TransportAddress,
+    peerId: Opt[PeerId],
+    ownEndpoint = Opt.none(QuicEndpoint),
+): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+  let quicConnection =
+    try:
+      if peerId.isSome():
+        await endpoint.dial(
+          address, PeerIdCertificateVerifier(expectedPeerId: peerId.get())
+        )
+      else:
+        await endpoint.dial(address)
+    except QuicError as e:
+      raise
+        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
+    except DialError as e:
+      raise
+        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
+    except TransportOsError as e:
+      raise
+        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
+
+  self.wrapConnection(quicConnection, Direction.Out, ownEndpoint).valueOr:
+    quicConnection.close()
+    raise error.toException(QuicTransportDialError, "QuicTransport.dial failed")
+
 method dial*(
     self: QuicTransport,
     hostname: string,
@@ -717,11 +777,7 @@ method dial*(
     peerId: Opt[PeerId] = Opt.none(PeerId),
     dir: Direction = Direction.Out,
 ): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
-  let taAddress = initTAddress(address).valueOr:
-    raise error.toException(
-      QuicTransportDialError,
-      "QuicTransport.dial called with invalid address " & $address,
-    )
+  let taAddress = dialTAddress(address)
 
   if dir == Direction.In:
     let listenerEndpoint = self.listenerEndpointFor(taAddress).valueOr:
@@ -735,28 +791,31 @@ method dial*(
 
   let endpoint = self.dialEndpointFor(taAddress).valueOr:
     raise error.toException(QuicTransportDialError, "QuicTransport.dial failed")
+  await self.dialFrom(endpoint, taAddress, peerId)
 
-  let quicConnection =
-    try:
-      if peerId.isSome():
-        await endpoint.dial(
-          taAddress, PeerIdCertificateVerifier(expectedPeerId: peerId.get())
-        )
-      else:
-        await endpoint.dial(taAddress)
-    except QuicError as e:
-      raise
-        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
-    except DialError as e:
-      raise
-        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
-    except TransportOsError as e:
-      raise
-        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
+method dialEphemeral*(
+    self: QuicTransport,
+    hostname: string,
+    address: MultiAddress,
+    peerId: Opt[PeerId] = Opt.none(PeerId),
+): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+  ## `dial` shares the UDP socket of a listener. This dial opens a new UDP socket,
+  ## which closes with the connection.
+  let
+    taAddress = dialTAddress(address)
+    endpoint = self.newDialEndpoint(taAddress.family).valueOr:
+      raise error.toException(QuicTransportDialError, "QuicTransport.dial failed")
 
-  self.wrapConnection(quicConnection, Direction.Out).valueOr:
-    quicConnection.close()
-    raise error.toException(QuicTransportDialError, "QuicTransport.dial failed")
+  self.ephemeralDials.add(endpoint)
+  var connected = false
+  defer:
+    if not connected:
+      await endpoint.closeWait()
+    self.ephemeralDials.keepItIf(it != endpoint)
+
+  let conn = await self.dialFrom(endpoint, taAddress, peerId, Opt.some(endpoint))
+  connected = true
+  conn
 
 method upgrade*(
     self: QuicTransport, conn: RawConn, peerId: Opt[PeerId]
