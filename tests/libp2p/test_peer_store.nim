@@ -211,6 +211,47 @@ suite "PeerStore":
       changed == @[peerId1]
       peerStore[AgentBook][peerId1] == "test-agent/1.0"
 
+  test "removeHandler removes only the given listener":
+    let protoBook = PeerStore.new(nil)[ProtoBook]
+    var removedCalls, keptCalls = 0
+    proc removed(peerId: PeerId) {.gcsafe.} =
+      removedCalls.inc()
+
+    proc kept(peerId: PeerId) {.gcsafe.} =
+      keptCalls.inc()
+
+    protoBook.addHandler(removed)
+    protoBook.addHandler(kept)
+    protoBook[peerId1] = @[testcodec1]
+    check:
+      removedCalls == 1
+      keptCalls == 1
+
+    protoBook.removeHandler(removed)
+    protoBook[peerId1] = @[testcodec2]
+    check:
+      protoBook.del(peerId1)
+      removedCalls == 1
+      keptCalls == 3
+
+  test "a listener can remove itself during a notification":
+    let protoBook = PeerStore.new(nil)[ProtoBook]
+    var firstCalls, secondCalls = 0
+    proc first(peerId: PeerId) {.gcsafe, raises: [].} =
+      firstCalls.inc()
+      protoBook.removeHandler(first)
+
+    proc second(peerId: PeerId) {.gcsafe.} =
+      secondCalls.inc()
+
+    protoBook.addHandler(first)
+    protoBook.addHandler(second)
+    protoBook[peerId1] = @[testcodec1]
+    protoBook[peerId1] = @[testcodec2]
+    check:
+      firstCalls == 1
+      secondCalls == 2
+
   test "PeerBook API":
     # Set up address book
     var addressBook = PeerStore.new(nil)[AddressBook]
