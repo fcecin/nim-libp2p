@@ -42,6 +42,8 @@ const
   DefaultHeartbeatSleepTime* = 1
   MaxCircuit* = 128
   MaxCircuitPerPeer* = 16
+  DefaultHopReadTimeout* = chronos.seconds(10)
+    ## Maximum time for each step of a hop request before the bridge starts.
 
 logScope:
   topics = "libp2p relay"
@@ -57,6 +59,7 @@ type Relay* = ref object of LPProtocol
   peerCount: CountTable[PeerId]
 
   # number of reservation (relayv2) + number of connection (relayv1)
+  # It also limits the number of active circuits (relayv2).
   maxCircuit*: int
 
   maxCircuitPerPeer*: int
@@ -65,13 +68,20 @@ type Relay* = ref object of LPProtocol
   isCircuitRelayV1*: bool
   streamCount: int
   # RelayV2
+  activeCircuits: int ## Circuits that the relay opens or bridges, at most `maxCircuit`.
   rsvp: Table[PeerId, DateTime]
   reservationLoop: Future[void]
   reservationTTL*: times.Duration
   heartbeatSleepTime*: uint32
   limit*: Limit
+  hopReadTimeout*: chronos.Duration
+    ## Limits the first read, the dial of the destination and the stop handshake.
+    ## A value of zero or less gives `DefaultHopReadTimeout`.
 
 # Relay V2
+
+func effectiveHopReadTimeout(r: Relay): chronos.Duration =
+  if r.hopReadTimeout > ZeroDuration: r.hopReadTimeout else: DefaultHopReadTimeout
 
 proc createReserveResponse(
     r: Relay, pid: PeerId, expire: DateTime
@@ -133,10 +143,28 @@ proc handleReserve(
       trace "error signing the voucher", pid
       return
 
+  # After the `Left` event of a peer, only the TTL removes its reservation.
+  if not r.switch.isNil() and not r.switch.isConnected(pid):
+    libp2p_relay_reservation_attempts.inc(labelValues = ["not_connected"])
+    trace "Reservation refused, peer is not connected", peerId = pid
+    await stream.reset()
+    return
+
   r.rsvp[pid] = expire
   libp2p_relay_reservations_active.set(r.rsvp.len.int64)
   libp2p_relay_reservation_attempts.inc(labelValues = ["success"])
   await stream.writeLp(encode(msg))
+
+proc sendConnectionFailed(
+    r: Relay, stream: Stream
+) {.async: (raises: [CancelledError, LPStreamError]).} =
+  ## Resets a stream that does not accept the status in time.
+  ## Without this limit, a source that does not read keeps its circuit slot.
+  try:
+    await sendHopStatus(stream, ConnectionFailed).wait(r.effectiveHopReadTimeout())
+  except AsyncTimeoutError:
+    trace "Hop status write timed out", peerId = stream.peerId
+    await stream.reset()
 
 proc handleConnect(
     r: Relay, srcStream: Stream, msg: HopMessage
@@ -154,10 +182,22 @@ proc handleConnect(
       await sendHopStatus(srcStream, MalformedMessage)
       return
     src = srcStream.peerId
+  if src == dst:
+    libp2p_relay_connections.inc(labelValues = ["permission_denied"])
+    trace "refusing self relay connection", peerId = src
+    await sendHopStatus(srcStream, PermissionDenied)
+    return
   if dst notin r.rsvp:
     libp2p_relay_connections.inc(labelValues = ["no_reservation"])
     trace "refusing connection, no reservation", src, dst
     await sendHopStatus(srcStream, NoReservation)
+    return
+
+  if r.activeCircuits >= r.maxCircuit:
+    libp2p_relay_connections.inc(labelValues = ["limit"])
+    trace "too many active circuits",
+      src, dst, active = r.activeCircuits, max = r.maxCircuit
+    await sendHopStatus(srcStream, ResourceLimitExceeded)
     return
 
   r.peerCount.inc(src)
@@ -173,15 +213,22 @@ proc handleConnect(
     await sendHopStatus(srcStream, ResourceLimitExceeded)
     return
 
+  # There is no `await` between the limit checks and this line.
+  # A circuit that waits for its destination thus counts against `maxCircuit`.
+  r.activeCircuits.inc()
+  defer:
+    r.activeCircuits.dec()
+
+  let timeout = r.effectiveHopReadTimeout()
   let dstStream =
     try:
-      await r.switch.dial(dst, RelayV2StopCodec)
+      await r.switch.dial(dst, RelayV2StopCodec).wait(timeout)
     except CancelledError as exc:
       raise exc
-    except DialFailedError as exc:
+    except DialFailedError, AsyncTimeoutError:
       libp2p_relay_connections.inc(labelValues = ["dial_failed"])
-      trace "error opening relay stream", err = exc.msg, dst
-      await sendHopStatus(srcStream, ConnectionFailed)
+      trace "error opening relay stream", err = getCurrentExceptionMsg(), dst
+      await r.sendConnectionFailed(srcStream)
       return
   defer:
     await dstStream.close()
@@ -204,14 +251,17 @@ proc handleConnect(
       encode(HopMessage(msgType: Opt.some(HopMessageType.Status), status: Opt.some(Ok)))
     )
 
+  # After a failed handshake, a close can wait for a destination that does not answer.
   try:
-    await sendStopMsg()
+    await sendStopMsg().wait(timeout)
   except CancelledError as exc:
+    await dstStream.reset()
     raise exc
   except CatchableError as exc:
     libp2p_relay_connections.inc(labelValues = ["stop_failed"])
     trace "error sending stop message", err = exc.msg
-    await sendHopStatus(srcStream, ConnectionFailed)
+    await dstStream.reset()
+    await r.sendConnectionFailed(srcStream)
     return
 
   trace "relaying connection", src, dst
@@ -235,9 +285,18 @@ proc handleConnect(
 proc handleHopStreamV2*(
     r: Relay, stream: Stream
 ) {.async: (raises: [CancelledError, LPStreamError]).} =
-  let msg = HopMessage.decode(await stream.readLp(r.msgSize)).valueOr:
-    await sendHopStatus(stream, MalformedMessage)
-    return
+  let
+    timeout = r.effectiveHopReadTimeout()
+    request =
+      try:
+        await stream.readLp(r.msgSize).wait(timeout)
+      except AsyncTimeoutError:
+        trace "Hop message read timed out", peerId = stream.peerId, timeout
+        await stream.reset()
+        return
+    msg = HopMessage.decode(request).valueOr:
+      await sendHopStatus(stream, MalformedMessage)
+      return
   trace "relayv2 handle stream", hopMsg = msg
 
   if msg.msgType.isNone:
@@ -385,6 +444,7 @@ proc new*(
     maxCircuitPerPeer: int = MaxCircuitPerPeer,
     msgSize: int = RelayMsgSize,
     circuitRelayV1: bool = false,
+    hopReadTimeout: chronos.Duration = DefaultHopReadTimeout,
 ): T =
   let r = T(
     reservationTTL: clampReservationTTL(reservationTTL),
@@ -394,6 +454,7 @@ proc new*(
     maxCircuitPerPeer: maxCircuitPerPeer,
     msgSize: msgSize,
     isCircuitRelayV1: circuitRelayV1,
+    hopReadTimeout: hopReadTimeout,
   )
 
   proc handleStream(
