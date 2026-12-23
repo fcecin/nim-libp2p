@@ -8,6 +8,7 @@ import stew/byteutils
 import ../../../libp2p/protocols/connectivity/dcutr/core as dcore
 import ../../../libp2p/protocols/connectivity/dcutr/[client, server]
 from ../../../libp2p/protocols/connectivity/autonat/types import NetworkReachability
+from ../../../libp2p/protocols/identify import IdentifyCodec
 import ../../../libp2p/connmanager
 import ../../../libp2p/protocols/connectivity/relay/[relay, client as relayclient]
 import ../../../libp2p/[builders, utils/future]
@@ -60,6 +61,12 @@ proc waitDirectConnIdentified(
 
   clientSwitch.connManager.addPeerEventHandler(onIdentified, PeerEventKind.Identified)
   identified
+
+proc addDirectConn(behindNAT, public: Switch) {.async.} =
+  ## Connects `public` directly to `behindNAT` and keeps the relayed connection open.
+  let directConnIdentified = waitDirectConnIdentified(behindNAT, public.peerId)
+  await public.connect(behindNAT.peerId, behindNAT.peerAddrs, reuseConnection = false)
+  await directConnIdentified
 
 suite "Dcutr":
   teardown:
@@ -229,6 +236,65 @@ suite "Dcutr":
     check:
       synced.isErr()
       publicSwitch.connManager.connCount(behindNATSwitch.peerId) == 2
+
+  asyncTest "DCUtR receiver ignores a relayed Connect once a direct connection exists":
+    let relayClient = RelayClient.new()
+    let behindNATSwitch = makeSwitch(relayClient = relayClient)
+    let publicSwitch = makeSwitch()
+    publicSwitch.mount(Dcutr.new(publicSwitch, allowPrivateAddrs = true))
+
+    await allFutures(behindNATSwitch.start(), publicSwitch.start())
+    defer:
+      await allFutures(behindNATSwitch.stop(), publicSwitch.stop())
+
+    let relaySwitch = await connectOverRelay(behindNATSwitch, publicSwitch, relayClient)
+    defer:
+      await relaySwitch.stop()
+    await addDirectConn(behindNATSwitch, publicSwitch)
+
+    # A dial uses the direct connection, so open the stream on the relayed one.
+    let relayed =
+      behindNATSwitch.connManager.getConnections(publicSwitch.peerId).tryGet()[0]
+    let stream = await behindNATSwitch.dialer.negotiateStream(
+      await behindNATSwitch.connManager.getStream(relayed), @[DcutrCodec]
+    )
+    defer:
+      await stream.close()
+    check stream.isRelayed()
+
+    # The receiver closes the stream and sends no Connect back.
+    expect LPStreamError:
+      await stream.send(MsgType.Connect, behindNATSwitch.peerAddrs)
+      discard await stream.readLp(1024)
+
+  asyncTest "New streams use the direct connection while the relayed one is open":
+    let relayClient = RelayClient.new()
+    let behindNATSwitch = makeSwitch(relayClient = relayClient)
+    let publicSwitch = makeSwitch()
+
+    await allFutures(behindNATSwitch.start(), publicSwitch.start())
+    defer:
+      await allFutures(behindNATSwitch.stop(), publicSwitch.stop())
+
+    let relaySwitch = await connectOverRelay(behindNATSwitch, publicSwitch, relayClient)
+    defer:
+      await relaySwitch.stop()
+    await addDirectConn(behindNATSwitch, publicSwitch)
+
+    for (switch, remote) in [
+      (behindNATSwitch, publicSwitch), (publicSwitch, behindNATSwitch)
+    ]:
+      let
+        conns = switch.connManager.getConnections(remote.peerId).tryGet()
+        direct = conns[^1].connection.getUnderlying() # the newer connection
+        stream = await switch.dial(remote.peerId, IdentifyCodec)
+        streamWithAddrs =
+          await switch.dial(remote.peerId, remote.peerAddrs, IdentifyCodec)
+      check:
+        conns.len == 2
+        stream.getUnderlying() == direct
+        streamWithAddrs.getUnderlying() == direct
+      await allFutures(stream.reset(), streamWithAddrs.reset())
 
   asyncTest "DCUtR QUIC initiator uses listener role":
     let relayClient = RelayClient.new()

@@ -8,9 +8,15 @@ import chronos, results
 import ../../libp2p/[muxer_store, muxers/muxer, stream/connection, peerinfo]
 import ../tools/unittest
 import ../tools/crypto
+import ../tools/stream
 
 template makeMuxer(name: untyped, pid: PeerId, dir: Direction = Direction.In) =
   let name = Muxer(connection: Connection.new(pid, dir))
+  defer:
+    await name.close()
+
+template makeRelayedMuxer(name: untyped, pid: PeerId, dir: Direction) =
+  let name = Muxer(connection: newRelayedConnection(pid, dir))
   defer:
     await name.close()
 
@@ -232,6 +238,42 @@ suite "MuxerStore":
 
     discard store.add(muxIn)
     check store.selectMuxer(pid, Direction.Out) == nil
+
+  asyncTest "selectMuxer returns a direct muxer before an older relayed one":
+    let store = MuxerStore.new()
+    makeRelayedMuxer(relayed, pid, Direction.Out)
+    makeMuxer(direct, pid, Direction.Out)
+
+    check:
+      store.add(relayed)
+      store.add(direct)
+      store.selectMuxer(pid, Direction.Out) == direct
+
+  asyncTest "selectMuxer returns a relayed muxer when only the other direction is direct":
+    let store = MuxerStore.new()
+    makeRelayedMuxer(relayedOut, pid, Direction.Out)
+    makeMuxer(directIn, pid, Direction.In)
+
+    check:
+      store.add(relayedOut)
+      store.add(directIn)
+      store.selectMuxer(pid, Direction.Out) == relayedOut
+      store.selectMuxer(pid, Direction.In) == directIn
+
+  asyncTest "selectMuxer returns the oldest muxer when all are direct or all are relayed":
+    let store = MuxerStore.new()
+    makeMuxer(direct1, pidA, Direction.Out)
+    makeMuxer(direct2, pidA, Direction.Out)
+    makeRelayedMuxer(relayed1, pidB, Direction.Out)
+    makeRelayedMuxer(relayed2, pidB, Direction.Out)
+
+    check:
+      store.add(direct1)
+      store.add(direct2)
+      store.add(relayed1)
+      store.add(relayed2)
+      store.selectMuxer(pidA, Direction.Out) == direct1
+      store.selectMuxer(pidB, Direction.Out) == relayed1
 
   asyncTest "getAll returns all muxers grouped by peer":
     let store = MuxerStore.new()

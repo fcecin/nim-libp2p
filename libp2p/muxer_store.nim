@@ -6,6 +6,7 @@ import results
 from peerinfo import PeerId
 from muxers/muxer import Muxer
 from stream/connection import Direction
+from protocols/connectivity/relay/rconn import isRelayed
 
 const MuxerStoreNoConnectionsCause = "No connections for peer"
 
@@ -75,11 +76,18 @@ proc getPeers*(s: MuxerStore, dir: Direction): seq[PeerId] =
   return peers
 
 proc selectMuxer*(s: MuxerStore, peerId: PeerId, dir: Direction): Muxer =
+  ## Selects the first direct muxer with direction `dir`.
+  ## If all the muxers with this direction are relayed, selects the first of them.
+  var relayed: Muxer
   s.muxed.withValue(peerId, muxers):
-    for _, m in muxers[]:
-      if m.connection.dir == dir:
+    for m in muxers[]:
+      if m.connection.dir != dir:
+        continue
+      if not m.connection.isRelayed():
         return m
-  return nil
+      if relayed.isNil():
+        relayed = m
+  return relayed
 
 proc clear*(s: MuxerStore) =
   s.muxed.clear()

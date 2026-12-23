@@ -370,3 +370,17 @@ suite "Circuit Relay":
     )
     check:
       noDestination.isOfError(MissingPeerIdCause)
+
+  asyncTest "tryDial returns a relayed connection for a v1 relay":
+    await src.connect(srelay)
+    await srelay.connect(dst)
+    let transport = RelayTransport.new(clSrc, src.transports[0].upgrader)
+
+    let conn = (
+      await transport.tryDial(
+        ma($srelay.peerAddrs[0] & "/p2p/" & $srelay.peerId & "/p2p-circuit"),
+        Opt.some(dst.peerId),
+      )
+    ).tryGet()
+    check conn.isRelayed()
+    await conn.close()
