@@ -514,6 +514,76 @@ suite "Connection Manager":
     checkUntilTimeout:
       events == @["Joined", "Left"]
 
+  asyncTest "Joined carries the connection of the first muxer of a peer":
+    let connMngr = newMaxTotal(maxConnsPerPeer = 2)
+    defer:
+      await connMngr.stop()
+
+    var joinedConns: seq[RawConn]
+    proc onJoined(
+        handlerPeerId: PeerId, event: PeerEvent
+    ) {.async: (raises: [CancelledError]).} =
+      joinedConns.add(event.conn)
+
+    connMngr.addPeerEventHandler(onJoined, PeerEventKind.Joined)
+
+    let
+      first = makeMuxer(peerId, Direction.In)
+      second = makeMuxer(peerId, Direction.Out)
+    check (await connMngr.storeMuxer(first)).isOk()
+    check (await connMngr.storeMuxer(second)).isOk()
+    check joinedConns == @[first.connection]
+
+  asyncTest "Joined carries the connection of a sibling muxer that joins first":
+    let connMngr = newMaxTotal(maxConnsPerPeer = 2)
+    defer:
+      await connMngr.stop()
+
+    let
+      first = makeMuxer(peerId, Direction.Out)
+      second = makeMuxer(peerId, Direction.In)
+      unblockFirst = newAsyncEvent()
+    var joinedConns: seq[RawConn]
+
+    proc connectedHandler(
+        handlerPeerId: PeerId, event: ConnEvent
+    ) {.async: (raises: [CancelledError]).} =
+      if not event.incoming:
+        await unblockFirst.wait()
+
+    proc onJoined(
+        handlerPeerId: PeerId, event: PeerEvent
+    ) {.async: (raises: [CancelledError]).} =
+      joinedConns.add(event.conn)
+
+    connMngr.addConnEventHandler(connectedHandler, ConnEventKind.Connected)
+    connMngr.addPeerEventHandler(onJoined, PeerEventKind.Joined)
+
+    let firstStore = connMngr.storeMuxer(first)
+    check (await connMngr.storeMuxer(second)).isOk()
+    unblockFirst.fire()
+    check (await firstStore).isOk()
+    check:
+      connMngr.connCount(peerId) == 2
+      joinedConns == @[second.connection]
+
+  asyncTest "a PeerEvent made without a connection carries nil":
+    let connMngr = newMaxTotal()
+    defer:
+      await connMngr.stop()
+
+    var identifiedConns: seq[RawConn]
+    proc onIdentified(
+        handlerPeerId: PeerId, event: PeerEvent
+    ) {.async: (raises: [CancelledError]).} =
+      identifiedConns.add(event.conn)
+
+    connMngr.addPeerEventHandler(onIdentified, PeerEventKind.Identified)
+    await connMngr.triggerPeerEvents(
+      peerId, PeerEvent(kind: PeerEventKind.Identified, initiator: true)
+    )
+    check identifiedConns == @[RawConn(nil)]
+
   asyncTest "drop connections for peer":
     let connMngr = newMaxTotal(maxConnsPerPeer = 2)
 
