@@ -3,6 +3,7 @@
 
 {.used.}
 
+import std/sequtils
 import chronos
 import
   ../../../libp2p/[
@@ -18,7 +19,7 @@ import
     protocols/connectivity/autonatv2/mockclient,
     utils/future,
   ]
-import ../../tools/[unittest, futures, crypto, multiaddress]
+import ../../tools/[unittest, futures, crypto, lifecycle, multiaddress]
 
 const VerifyInterval = 50.milliseconds
 
@@ -70,6 +71,21 @@ method sendDialRequest(
 .} =
   await sleepAsync(self.delay)
   await procCall AutonatV2ClientMock(self).sendDialRequest(pid, testAddrs)
+
+type OpenRequestsClientMock = ref object of DelayedClientMock
+  open: int
+  mostOpen: int
+
+method sendDialRequest(
+    self: OpenRequestsClientMock, pid: PeerId, testAddrs: seq[MultiAddress]
+): Future[AutonatV2Response] {.
+    async: (raises: [AutonatV2Error, CancelledError, DialFailedError, LPStreamError])
+.} =
+  self.open.inc()
+  self.mostOpen = max(self.mostOpen, self.open)
+  defer:
+    self.open.dec()
+  await procCall DelayedClientMock(self).sendDialRequest(pid, testAddrs)
 
 proc newService(
     reachability: NetworkReachability,
@@ -388,3 +404,81 @@ suite "AutonatV2 Service":
     check:
       client.dials == 0
       service.networkReachability == NetworkReachability.Unknown
+
+  asyncTest "a configured positive quorum of two waits for a second server":
+    let
+      (service, client) = newService(
+        Reachable,
+        config = AutonatV2ServiceConfig.new(negativeQuorum = 2, positiveQuorum = 2),
+      )
+      switch = createSwitch()
+      peer1 = createSwitch()
+      peer2 = createSwitch()
+      reachable = service.awaitReachability(Reachable)
+
+    await allFuturesRaising(
+      startAutonatSwitch(switch, service), peer1.start(), peer2.start()
+    )
+    defer:
+      await allFuturesRaising(
+        stopAutonatSwitch(switch, service), peer1.stop(), peer2.stop()
+      )
+
+    await switch.connect(peer1)
+    await sleepAsync(VerifyInterval * 4)
+    check:
+      # one server cannot decide, so it gets no request
+      client.dials == 0
+      service.networkReachability == NetworkReachability.Unknown
+
+    await switch.connect(peer2)
+    await reachable
+    check service.networkReachability == Reachable
+
+  asyncTest "without the IP groups two servers on one IP reach a quorum of two":
+    let
+      (service, _) = newService(
+        Reachable,
+        config = AutonatV2ServiceConfig.new(
+          negativeQuorum = 2, positiveQuorum = 2, groupByIp = false
+        ),
+      )
+      switch = createSwitch()
+      peers = @[createSwitch(), createSwitch()]
+      reachable = service.awaitReachability(Reachable)
+
+    startAndDeferStop(peers & switch)
+    for peer in peers:
+      await switch.connect(peer)
+      for muxer in switch.connManager.getConnections(peer.peerId).get():
+        muxer.connection.observedAddr = Opt.some(ma("/ip4/8.8.8.8/tcp/4040"))
+
+    await service.start(switch)
+    defer:
+      await service.stop(switch)
+    await reachable
+    check service.networkReachability == Reachable
+
+  asyncTest "the default service asks one server at a time while dial-backs succeed":
+    let
+      client = OpenRequestsClientMock(
+        delay: 1.milliseconds,
+        response: mockResponse(Reachable),
+        finished: newFuture[void](),
+      )
+      service = AutonatV2Service.new(client = client)
+      switch = createSwitch()
+      peers = newSeqWith(4, createSwitch())
+      reachable = service.awaitReachability(Reachable)
+
+    startAndDeferStop(peers & switch)
+    for peer in peers:
+      await switch.connect(peer)
+
+    await service.start(switch)
+    defer:
+      await service.stop(switch)
+    await reachable
+    check:
+      service.networkReachability == Reachable
+      client.mostOpen == 1
