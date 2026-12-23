@@ -1660,6 +1660,455 @@ suite "AddressManager verify and announce":
       manager.candidates().allIt(it.address != guessed)
       manager.candidates().anyIt(it.address == observed)
 
+suite "AddressManager pinned addresses":
+  var observerAddress: ObserverAddress
+  teardown:
+    checkTrackers()
+
+  test "the pinned addresses invalidate only when they change":
+    let manager = makeManager()
+    let address = ma("/ip4/1.2.3.4/tcp/1")
+    let initialRevision = manager.revision
+
+    manager.setPinnedAddrs(@[address])
+    check manager.revision == initialRevision + 1
+    manager.setPinnedAddrs(@[address])
+    check manager.revision == initialRevision + 1
+
+    manager.setPinnedAddrs(@[])
+    check manager.revision == initialRevision + 2
+    manager.setPinnedAddrs(@[])
+    check manager.revision == initialRevision + 2
+
+  asyncTest "an unreachable pinned address stays, after the others":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      pinnedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      upnpAddr = ma("/ip4/9.9.9.9/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(constantMapper(@[pinnedAddr, listenAddr]), AddrSource.Pinned)
+    manager.addMapper(addingMapper(@[upnpAddr]), AddrSource.Upnp)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[pinnedAddr, listenAddr, upnpAddr]
+
+    check:
+      manager.update(upnpAddr, AddrState.Confirmed)
+      manager.update(pinnedAddr, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, upnpAddr, pinnedAddr]
+
+    check manager.update(pinnedAddr, AddrState.Confirmed)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[pinnedAddr, listenAddr, upnpAddr]
+
+  asyncTest "an unreachable private pinned address keeps its place":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      pinnedAddr = ma("/ip4/10.0.0.1/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(constantMapper(@[pinnedAddr, listenAddr]), AddrSource.Pinned)
+    await resolveAndPublish(manager, peerInfo)
+
+    check manager.update(pinnedAddr, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[pinnedAddr, listenAddr]
+
+  asyncTest "a pinned relay route stays after a direct address is confirmed":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      directAddr = ma("/ip4/9.9.9.9/tcp/1")
+      pinnedRoute = ma("/ip4/1.2.3.4/tcp/1/p2p-circuit")
+      otherRoute = ma("/ip4/5.6.7.8/tcp/1/p2p-circuit")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(@[pinnedRoute])
+    manager.addMapper(addingMapper(@[directAddr]), AddrSource.Upnp)
+    # AutoRelay puts its routes first, and one of them can be the pinned route
+    manager.addMapper(
+      constantMapper(@[pinnedRoute, otherRoute, listenAddr, directAddr]),
+      AddrSource.Circuit,
+    )
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[pinnedRoute, otherRoute, listenAddr, directAddr]
+
+    check manager.update(directAddr, AddrState.Confirmed)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, directAddr, pinnedRoute]
+
+  asyncTest "a pinned relay route stays before an unreachable pinned address":
+    let
+      listenAddr = ma("/ip4/9.9.9.9/tcp/1")
+      pinnedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      pinnedRoute = ma("/ip4/5.6.7.8/tcp/1/p2p-circuit")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(@[pinnedAddr, pinnedRoute])
+    await resolveAndPublish(manager, peerInfo)
+
+    check:
+      manager.update(listenAddr, AddrState.Confirmed)
+      manager.update(pinnedAddr, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, pinnedRoute, pinnedAddr]
+
+  asyncTest "pinned addresses are announced with the AutoNAT and AutoRelay ones":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      guessedAddr = ma("/ip4/9.9.9.9/tcp/1")
+      relayRoute = ma("/ip4/5.6.7.8/tcp/1/p2p-circuit")
+      pinnedAddr = ma("/dns4/node.example/tcp/1")
+      manager = makeManager(verifier = makeStubVerifier())
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(constantMapper(@[pinnedAddr, listenAddr]), AddrSource.Pinned)
+    manager.addMapper(addingMapper(@[guessedAddr]), AddrSource.Autonat)
+    manager.addMapper(addingMapper(@[relayRoute]), AddrSource.Circuit)
+    await resolveAndPublish(manager, peerInfo)
+
+    # the guess waits for the verifier, but the pinned address does not
+    check peerInfo.current.addrs == @[pinnedAddr, listenAddr, relayRoute]
+
+    check manager.update(guessedAddr, AddrState.Confirmed)
+    await resolveAndPublish(manager, peerInfo)
+
+    # the confirmed IPv4 address replaces the relay
+    check peerInfo.current.addrs == @[pinnedAddr, listenAddr, guessedAddr]
+
+  asyncTest "an explicit announce list replaces the pinned addresses":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      pinnedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      announcedAddr = ma("/ip4/9.9.9.9/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr], @[announcedAddr])
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(@[pinnedAddr])
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[announcedAddr]
+
+    manager.setAnnouncedAddrs(@[])
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, pinnedAddr]
+
+  asyncTest "the address policy applies to the pinned addresses":
+    let
+      publicAddr = ma("/ip4/1.2.3.4/tcp/1")
+      privateAddr = ma("/ip4/10.0.0.1/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, addressPolicy = publicRoutableAddressPolicy)
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(@[privateAddr, publicAddr])
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[publicAddr]
+
+  asyncTest "a refuted identify guess stays when it is also pinned":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      pinnedAddr = ma("/ip4/8.8.8.8/tcp/9")
+      verifier = makeStubVerifier(@[verdict(pinnedAddr, AddrState.Unreachable)])
+      manager = makeManager(minCount = 1, verifier = verifier)
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+      refuted = newAsyncEvent()
+
+    manager.deriveIdentifyCandidates = true
+    manager.onReachabilityChange = proc(
+        reachability: NetworkReachability
+    ) {.async: (raises: [CancelledError]).} =
+      refuted.fire()
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(@[pinnedAddr])
+    await resolveAndPublish(manager, peerInfo)
+    check manager.addObservation(
+      PeerId.random(), pinnedAddr, observerAddress.observerAddr()
+    )
+    manager.triggerVerification()
+    await refuted.wait()
+
+    check manager.candidates().anyIt(
+      it.address == pinnedAddr and it.state == AddrState.Unreachable and
+        it.sources == {AddrSource.Identify, AddrSource.Pinned}
+    )
+
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, pinnedAddr]
+
+  asyncTest "a wildcard IP or a port 0 is not announced":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      dialable = @[
+        ma("/ip4/1.2.3.4/tcp/1"),
+        ma("/ip4/1.2.3.4/udp/1/quic-v1"),
+        ma("/ip6/2001:db8::1/tcp/1"),
+        ma("/dns4/node.example/tcp/1/wss"),
+        ma("/ip4/5.6.7.8/tcp/1/p2p-circuit"),
+        ma("/dns4/relay.example/tcp/1/p2p-circuit"),
+        ma("/memorytransport/pinned"),
+      ]
+      undialable = @[
+        ma("/ip4/0.0.0.0/tcp/1"),
+        ma("/ip4/0.0.0.0/udp/1/quic-v1"),
+        ma("/ip6/::/tcp/1"),
+        ma("/ip6/::ffff:0.0.0.0/tcp/1"),
+        ma("/ip4/1.2.3.4/tcp/0"),
+        ma("/ip4/1.2.3.4/udp/0/quic-v1"),
+        ma("/dns4/node.example/tcp/0"),
+        ma("/ip4/0.0.0.0/tcp/1/p2p-circuit"),
+        ma("/ip4/5.6.7.8/tcp/0/p2p-circuit"),
+      ]
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(undialable & dialable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check:
+      peerInfo.current.addrs == @[listenAddr] & dialable
+      manager.candidates().mapIt(it.address) == @[listenAddr] & dialable
+      manager.pinnedAddrs == undialable & dialable
+
+  asyncTest "a pinned address that is set two times is announced one time":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      pinnedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(@[pinnedAddr, pinnedAddr, listenAddr])
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, pinnedAddr]
+
+  asyncTest "a pinned listen address stays when it is unreachable":
+    let
+      publicAddr = ma("/ip4/1.2.3.4/tcp/1")
+      privateAddr = ma("/ip4/192.168.0.2/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[publicAddr, privateAddr])
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(@[publicAddr])
+    await resolveAndPublish(manager, peerInfo)
+
+    check manager.update(publicAddr, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[privateAddr, publicAddr]
+
+    manager.setPinnedAddrs(@[])
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[privateAddr]
+
+  asyncTest "a new pinned list keeps the state of an address that stays":
+    let
+      first = ma("/ip4/1.2.3.4/tcp/1")
+      second = ma("/ip4/1.2.3.4/tcp/2")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager)
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(@[first, second])
+    await resolveAndPublish(manager, peerInfo)
+    check manager.update(second, AddrState.Confirmed)
+
+    manager.setPinnedAddrs(@[second])
+    await resolveAndPublish(manager, peerInfo)
+
+    check:
+      manager.candidates().mapIt(it.address) == @[second]
+      manager.confirmedAddrs() == @[second]
+
+  asyncTest "a new pinned list removes only the addresses with no other source":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      mappedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      fedAddr = ma("/ip4/1.2.3.4/tcp/2")
+      oldAddr = ma("/ip4/1.2.3.4/tcp/3")
+      newAddr = ma("/ip4/1.2.3.4/tcp/4")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    func sourcesOf(address: MultiAddress): set[AddrSource] =
+      for candidate in manager.candidates():
+        if candidate.address == address:
+          return candidate.sources
+
+    startAndDeferStop(manager)
+    manager.addMapper(addingMapper(@[mappedAddr]), AddrSource.Upnp)
+    manager.add(fedAddr, AddrSource.ExplicitIp)
+    manager.setPinnedAddrs(@[listenAddr, mappedAddr, fedAddr, oldAddr])
+    await resolveAndPublish(manager, peerInfo)
+
+    check:
+      peerInfo.current.addrs == @[listenAddr, mappedAddr, fedAddr, oldAddr]
+      sourcesOf(listenAddr) == {AddrSource.Listen, AddrSource.Pinned}
+      sourcesOf(mappedAddr) == {AddrSource.Upnp, AddrSource.Pinned}
+      sourcesOf(fedAddr) == {AddrSource.ExplicitIp, AddrSource.Pinned}
+      sourcesOf(oldAddr) == {AddrSource.Pinned}
+
+    manager.setPinnedAddrs(@[newAddr])
+    await resolveAndPublish(manager, peerInfo)
+
+    check:
+      peerInfo.current.addrs == @[listenAddr, mappedAddr, newAddr, fedAddr]
+      sourcesOf(listenAddr) == {AddrSource.Listen}
+      sourcesOf(mappedAddr) == {AddrSource.Upnp}
+      sourcesOf(fedAddr) == {AddrSource.ExplicitIp}
+      sourcesOf(newAddr) == {AddrSource.Pinned}
+      manager.candidates().allIt(it.address != oldAddr)
+
+  asyncTest "an address from a mapper and the setter stays until both remove it":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      pinnedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+      mapper = addingMapper(@[pinnedAddr])
+
+    startAndDeferStop(manager)
+    manager.setPinnedAddrs(@[pinnedAddr])
+    manager.addMapper(mapper, AddrSource.Pinned)
+    await resolveAndPublish(manager, peerInfo)
+
+    manager.removeMapper(mapper)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, pinnedAddr]
+
+    manager.addMapper(mapper, AddrSource.Pinned)
+    await resolveAndPublish(manager, peerInfo)
+    check manager.update(pinnedAddr, AddrState.Confirmed)
+    manager.setPinnedAddrs(@[])
+    await resolveAndPublish(manager, peerInfo)
+
+    check manager.confirmedAddrs() == @[pinnedAddr]
+
+    manager.removeMapper(mapper)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr]
+
+  asyncTest "a mapper can set the pinned addresses":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      pinnedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+    let settingMapper: AddressMapper = proc(
+        listenAddrs: seq[MultiAddress]
+    ): Future[seq[MultiAddress]] {.async: (raises: [CancelledError]).} =
+      manager.setPinnedAddrs(@[pinnedAddr])
+      listenAddrs
+
+    startAndDeferStop(manager)
+    manager.addMapper(settingMapper, AddrSource.Listen)
+    # the setter changes an input of the pass that runs the mapper
+    check (await manager.resolve()).stale
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, pinnedAddr]
+
+    let revision = manager.revision
+    await resolveAndPublish(manager, peerInfo)
+
+    # a new revision in each pass would make the switch refresh with no end
+    check manager.revision == revision
+
+  asyncTest "a removed pinned address is not announced":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      mappedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      setAddr = ma("/ip4/1.2.3.4/tcp/2")
+      addedAddr = ma("/ip4/1.2.3.4/tcp/3")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+      mapper = addingMapper(@[mappedAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(mapper, AddrSource.Pinned)
+    manager.setPinnedAddrs(@[setAddr])
+    manager.add(addedAddr, AddrSource.Pinned)
+    await resolveAndPublish(manager, peerInfo)
+    for address in [mappedAddr, setAddr, addedAddr]:
+      check manager.update(address, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, mappedAddr, setAddr, addedAddr]
+
+    manager.removeMapper(mapper)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, setAddr, addedAddr]
+
+    check manager.remove(addedAddr)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, setAddr]
+
+    manager.setPinnedAddrs(@[])
+    await resolveAndPublish(manager, peerInfo)
+
+    check:
+      peerInfo.current.addrs == @[listenAddr]
+      manager.candidates().mapIt(it.address) == @[listenAddr]
+
+  asyncTest "the pinned addresses stay set after a stop and a start":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      mappedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      setAddr = ma("/ip4/1.2.3.4/tcp/2")
+      addedAddr = ma("/ip4/1.2.3.4/tcp/3")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(addingMapper(@[mappedAddr]), AddrSource.Pinned)
+    manager.setPinnedAddrs(@[setAddr])
+    manager.add(addedAddr, AddrSource.Pinned)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, mappedAddr, setAddr, addedAddr]
+
+    manager.stop()
+    check:
+      manager.candidates().len == 0
+      manager.pinnedAddrs == @[setAddr]
+
+    manager.start()
+    await resolveAndPublish(manager, peerInfo)
+
+    # only the setter keeps its address, because `stop` removes mappers and candidates
+    check:
+      peerInfo.current.addrs == @[listenAddr, setAddr]
+      manager.candidates().mapIt(it.address) == @[listenAddr, setAddr]
+
 suite "Switch-owned AddressManager":
   var observerAddress: ObserverAddress
   privateAccess(AddressManager)
@@ -1816,3 +2265,25 @@ suite "Switch-owned AddressManager":
     check:
       switch.addressManager.mostObservedProtosAndPorts().len == 0
       switch.addressManager.externalAddrFor(listenAddr) == listenAddr
+
+  asyncTest "the switch announces the pinned addresses after a restart":
+    let
+      switch = makeStandardSwitch(ma("/memorytransport/*"))
+      first = ma("/ip4/1.2.3.4/tcp/1")
+      second = ma("/ip4/1.2.3.4/tcp/2")
+
+    switch.addressManager.setPinnedAddrs(@[first, second])
+    await switch.start()
+    defer:
+      await switch.stop()
+
+    check switch.peerAddrs == switch.addressManager.boundAddrs & @[first, second]
+
+    check switch.addressManager.update(first, AddrState.Unreachable)
+    await switch.refreshAddresses()
+    check switch.peerAddrs == switch.addressManager.boundAddrs & @[second, first]
+
+    await switch.stop()
+    await switch.start()
+
+    check switch.peerAddrs == switch.addressManager.boundAddrs & @[first, second]
