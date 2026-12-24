@@ -19,6 +19,8 @@ import
     peerinfo,
     crypto/crypto,
     protocols/protocol,
+    protocols/connectivity/relay/client,
+    protocols/connectivity/relay/relay,
     protocols/secure/noise,
     muxers/muxer,
     muxers/mplex/lpchannel,
@@ -83,6 +85,30 @@ proc noopHandler(
     stream: Stream, proto: ProtoCodec
 ) {.async: (raises: [CancelledError]).} =
   discard
+
+proc queuePeerEvents(s, peer: Switch): AsyncQueue[PeerEvent] =
+  ## Queues the Joined and Identified events that `s` triggers for `peer`.
+  let events = newAsyncQueue[PeerEvent]()
+  proc queue(peerId: PeerId, event: PeerEvent) {.async: (raises: [CancelledError]).} =
+    if peerId == peer.peerId:
+      await events.addLast(event)
+
+  s.addPeerEventHandler(queue, PeerEventKind.Joined)
+  s.addPeerEventHandler(queue, PeerEventKind.Identified)
+  events
+
+proc next(
+    events: AsyncQueue[PeerEvent], count: int
+): Future[seq[PeerEvent]] {.async: (raises: [CancelledError]).} =
+  ## Waits for the next `count` events.
+  var popped: seq[PeerEvent]
+  for _ in 0 ..< count:
+    popped.add(await events.popFirst())
+  popped
+
+proc connsWith(s, peer: Switch): seq[RawConn] =
+  ## The connections that `s` has with `peer`, oldest first.
+  s.connManager.getConnections(peer.peerId).valueOr(@[]).mapIt(it.connection)
 
 suite "Switch":
   teardown:
@@ -559,6 +585,92 @@ suite "Switch":
       kinds == {PeerEventKind.Joined, PeerEventKind.Left}
 
     await allFuturesRaising(switch1.stop(), switch2.stop(), switch3.stop())
+
+  asyncTest "e2e peer events carry the connection of the peer":
+    # On TCP, the connection of the muxer is above the transport connection.
+    # On QUIC, the two are the same object.
+    for address in [TcpAutoAddress, QuicAutoAddress]:
+      let
+        listener = makeStandardSwitch(address)
+        dialer = makeStandardSwitch(address)
+        listenerQueue = listener.queuePeerEvents(dialer)
+        dialerQueue = dialer.queuePeerEvents(listener)
+      startAndDeferStop(@[listener, dialer])
+
+      await dialer.connect(listener)
+      for (s, peer, queue) in [
+        (listener, dialer, listenerQueue), (dialer, listener, dialerQueue)
+      ]:
+        let
+          events = await queue.next(2)
+          conns = s.connsWith(peer)
+        check:
+          conns.len == 1
+          events.mapIt(it.kind) == @[PeerEventKind.Joined, PeerEventKind.Identified]
+          events.allIt(it.conn in conns)
+
+  asyncTest "e2e Identified tells a relayed and a direct connection of a peer apart":
+    let
+      relayClient = RelayClient.new()
+      relay =
+        makeStandardSwitchBuilder(TcpAutoAddress).withCircuitRelay(Relay.new()).build()
+      listener = makeStandardSwitchBuilder(TcpAutoAddress)
+        .withMaxConnsPerPeer(2)
+        .withCircuitRelay(relayClient)
+        .build()
+      dialer = makeStandardSwitchBuilder(TcpAutoAddress)
+        .withMaxConnsPerPeer(2)
+        .withCircuitRelay(RelayClient.new())
+        .build()
+      listenerQueue = listener.queuePeerEvents(dialer)
+      dialerQueue = dialer.queuePeerEvents(listener)
+
+    # The dialer holds back its identify reply on the relayed connection.
+    # The listener then identifies the direct connection first.
+    let
+      replyOnRelayed = newAsyncEvent()
+      identify = dialer.peerStore.identify
+      reply = identify.handler
+    identify.handler = proc(
+        stream: Stream, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
+      if stream.isRelayed():
+        await replyOnRelayed.wait()
+      await reply(stream, proto)
+
+    startAndDeferStop(@[relay, listener, dialer])
+
+    await listener.connect(relay)
+    discard await relayClient.reserve(relay.peerId, relay.peerAddrs)
+    let circuit = relay.peerAddrs[0] & ma("/p2p/" & $relay.peerId & "/p2p-circuit")
+    await dialer.connect(listener.peerId, @[circuit])
+    await dialer.connect(listener.peerId, listener.peerAddrs, reuseConnection = false)
+
+    let beforeReply = await listenerQueue.next(2)
+    replyOnRelayed.fire()
+    let
+      listenerEvents = beforeReply & (await listenerQueue.next(1))
+      dialerEvents = await dialerQueue.next(3)
+    check:
+      listenerEvents.mapIt((it.kind, it.conn.isRelayed())) ==
+        @[
+          (PeerEventKind.Joined, true),
+          (PeerEventKind.Identified, false),
+          (PeerEventKind.Identified, true),
+        ]
+      dialerEvents.mapIt((it.kind, it.conn.isRelayed())) ==
+        @[
+          (PeerEventKind.Joined, true),
+          (PeerEventKind.Identified, true),
+          (PeerEventKind.Identified, false),
+        ]
+    for (events, conns) in [
+      (listenerEvents, listener.connsWith(dialer)),
+      (dialerEvents, dialer.connsWith(listener)),
+    ]:
+      check:
+        conns.mapIt(it.isRelayed()) == @[true, false]
+        events.allIt(it.conn in conns)
 
   asyncTest "e2e should allow dropping peer from connection events":
     # use same private keys to emulate two connection from same peer

@@ -342,7 +342,9 @@ proc upgrader(
     await switch.peerStore.identify(muxed, conn.transportDir)
     await switch.connManager.triggerPeerEvents(
       muxed.connection.peerId,
-      PeerEvent(kind: PeerEventKind.Identified, initiator: false),
+      PeerEvent(
+        kind: PeerEventKind.Identified, initiator: false, conn: muxed.connection
+      ),
     )
   except CancelledError as e:
     raise e
