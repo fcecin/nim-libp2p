@@ -3,161 +3,128 @@
 
 {.push raises: [].}
 
-import std/sequtils
-
 import results
 import chronos, chronicles
 
 import core
 import
-  ../../protocol, ../../../stream/connection, ../../../switch, ../../../utils/future
+  ../../protocol, ../../../peeraddrpolicy, ../../../stream/connection, ../../../switch
 
-export DcutrError
+export DcutrError, DcutrOutcome
 
 type DcutrClient* = ref object
   connectTimeout: Duration
   maxDialableAddrs: int
   allowPrivateAddrs: bool
+  addressPolicy*: PeerAddressPolicy
+    ## Selects the addresses that this node sends and dials. Nil accepts all of them.
+    ## The policy of the peer store also applies to the addresses that this node dials.
+  handshakeTimeout*: Duration
+    ## Limits each step of the handshake, because a peer can stop its answers.
 
 logScope:
   topics = "libp2p hole-punching"
 
 proc new*(
     T: typedesc[DcutrClient],
-    connectTimeout = 15.seconds,
+    connectTimeout = DcutrConnectTimeout,
     maxDialableAddrs = 8,
     allowPrivateAddrs = false,
+    addressPolicy: PeerAddressPolicy = nil,
+    handshakeTimeout = DcutrHandshakeTimeout,
 ): T =
   return T(
     connectTimeout: connectTimeout,
     maxDialableAddrs: maxDialableAddrs,
     allowPrivateAddrs: allowPrivateAddrs,
+    addressPolicy: addressPolicy,
+    handshakeTimeout: handshakeTimeout,
   )
 
 func connectTimeout*(self: DcutrClient): Duration =
   self.connectTimeout
 
-proc connectDirectly(
+proc sync(
     self: DcutrClient,
     switch: Switch,
-    remotePeerId: PeerId,
-    peerDialableAddrs: seq[MultiAddress],
-    expectedIncoming: Future[void].Raising([DialFailedError, CancelledError]),
-): Future[Result[void, ref DcutrError]] {.async: (raises: [CancelledError]).} =
-  trace "Dcutr initiator starting direct dial attempts",
-    addresses = peerDialableAddrs, connectTimeout = self.connectTimeout
-  let dialFuts = peerDialableAddrs.mapIt(
-    switch.connect(
-      remotePeerId,
-      @[it],
-      reuseConnection = false,
-      dir = Direction.In,
-      bypassBackoff = true,
-    )
+    stream: Stream,
+    ourDialableAddrs: seq[MultiAddress],
+): Future[DcutrOutcome] {.
+    async: (raises: [CancelledError, AsyncTimeoutError, LPError])
+.} =
+  ## Exchanges the addresses with the peer, and then dials at the same time as the peer.
+  await stream.send(MsgType.Connect, ourDialableAddrs).wait(self.handshakeTimeout)
+  trace "Dcutr initiator sent a Connect message"
+  let rttStart = Moment.now()
+  let connectAnswer = await stream.receive(MsgType.Connect).wait(self.handshakeTimeout)
+  let halfRtt = (Moment.now() - rttStart) div 2'i64
+  trace "Dcutr initiator received a Connect message back", connectAnswer
+
+  let peerDialableAddrs = switch.peerStore.addressPolicy.filterAddrs(
+    punchTargets(connectAnswer.addrs, self.allowPrivateAddrs, self.addressPolicy)
   )
-  var futs = dialFuts
-  futs.add(expectedIncoming)
-  trace "Dcutr initiator waiting for direct dial or incoming connection",
-    attempts = futs.len
+  if peerDialableAddrs.len == 0:
+    trace "Aborting Dcutr because the receiver has no supported dialable addresses",
+      addresses = connectAnswer.addrs
+    return DcutrOutcome.Skipped
+
+  # Expected DCUtR connections bypass ConnManager limits.
+  trace "Dcutr initiator registering expected incoming connection",
+    remotePeerId = stream.peerId
+  let expectedIncoming = switch.expectDirectConnection(stream.peerId)
   defer:
-    trace "Dcutr initiator cancelling remaining direct dial attempts",
-      attempts = futs.len
-    await futs.cancelAndWait()
-    trace "Dcutr initiator finished direct dial cleanup"
+    await noCancel expectedIncoming.cancelAndWait()
 
-  let failure =
-    try:
-      discard await anyCompleted(futs).wait(self.connectTimeout)
-      trace "Dcutr initiator connected directly to the remote peer"
-      return ok()
-    except AllFuturesFailedError as e:
-      (ref CatchableError)(e)
-    except AsyncTimeoutError as e:
-      if dialFuts.allIt(it.finished and not it.completed()):
-        newException(AllFuturesFailedError, "all direct dial attempts failed")
-      else:
-        e
+  await stream.send(MsgType.Sync, @[]).wait(self.handshakeTimeout)
+  trace "Dcutr initiator sent a Sync message"
+  await sleepAsync(halfRtt)
 
-  if failure of AllFuturesFailedError:
-    trace "Dcutr initiator could not connect to the remote peer, all connect attempts failed",
-      addresses = peerDialableAddrs
-    return err(
-      newException(
-        DcutrError,
-        "Dcutr initiator could not connect to the remote peer, all connect attempts failed",
-        failure,
-      )
-    )
-
-  trace "Dcutr initiator could not connect to the remote peer, all connect attempts timed out",
-    addresses = peerDialableAddrs
-  err(
-    newException(
-      DcutrError,
-      "Dcutr initiator could not connect to the remote peer, all connect attempts timed out",
-      failure,
-    )
+  # Without a target, this node still waits, because the peer can dial it.
+  await switch.connectDirectly(
+    stream.peerId,
+    dialTargets(peerDialableAddrs, switch.transports, self.maxDialableAddrs),
+    Direction.In,
+    expectedIncoming,
+    self.connectTimeout,
   )
+  DcutrOutcome.Upgraded
 
-proc tryStartSync*(
+proc punch(
     self: DcutrClient, switch: Switch, remotePeerId: PeerId, addrs: seq[MultiAddress]
-): Future[Result[void, ref DcutrError]] {.async: (raises: [CancelledError]).} =
+): Future[Result[DcutrOutcome, ref DcutrError]] {.async: (raises: [CancelledError]).} =
+  ## Runs `sync` on a new stream. Each failure becomes a `DcutrError`.
   logScope:
-    peerId = switch.peerInfo.peerId
+    peerId = switch.peerId
 
-  var stream: Stream
+  var
+    stream: Stream
+    synced = false
   defer:
     if not stream.isNil():
-      await stream.close()
+      if synced:
+        await stream.close()
+      else:
+        # After a `close`, the stream stays until the peer closes its side too.
+        await stream.reset()
 
   try:
-    let ourDialableAddrs = punchTargets(addrs, self.allowPrivateAddrs)
+    let ourDialableAddrs =
+      punchTargets(addrs, self.allowPrivateAddrs, self.addressPolicy)
     if ourDialableAddrs.len == 0:
       trace "Aborting Dcutr because the initiator has no supported dialable addresses",
         addresses = addrs
-      return ok()
+      return ok(DcutrOutcome.Skipped)
 
-    stream = await switch.dial(remotePeerId, DcutrCodec)
-    await stream.send(MsgType.Connect, ourDialableAddrs)
-    trace "Dcutr initiator sent a Connect message"
-    let rttStart = Moment.now()
-    let connectAnswer = DcutrMsg.decode(await stream.readLp(1024)).valueOr:
-      return err(
-        error.toException(
-          DcutrError, "Dcutr initiator received an invalid Connect message"
-        )
-      )
-
-    var peerDialableAddrs = switch.peerStore.addressPolicy.filterAddrs(
-      punchTargets(connectAnswer.addrs, self.allowPrivateAddrs)
-    )
-    if peerDialableAddrs.len == 0:
-      trace "Aborting Dcutr because the receiver has no supported dialable addresses",
-        addresses = connectAnswer.addrs
-      return ok()
-
-    let rttEnd = Moment.now()
-    trace "Dcutr initiator received a Connect message back",
-      connectAnswer = connectAnswer
-    let halfRtt = (rttEnd - rttStart) div 2'i64
-
-    # Expected DCUtR connections bypass ConnManager limits.
-    trace "Dcutr initiator registering expected incoming connection",
-      remotePeerId = stream.peerId
-    let expectedIncoming = switch.connManager.expectDcutrConnection(stream.peerId, In)
-    defer:
-      expectedIncoming.cancelSoon()
-
-    await stream.send(MsgType.Sync, @[])
-    trace "Dcutr initiator sent a Sync message"
-    await sleepAsync(halfRtt)
-
-    if peerDialableAddrs.len > self.maxDialableAddrs:
-      peerDialableAddrs = peerDialableAddrs[0 ..< self.maxDialableAddrs]
-    let connected = await self.connectDirectly(
-      switch, stream.peerId, peerDialableAddrs, waitExpectedConnection(expectedIncoming)
-    )
-    connected
+    stream = await switch.dial(remotePeerId, DcutrCodec).wait(self.handshakeTimeout)
+    let outcome = await self.sync(switch, stream, ourDialableAddrs)
+    synced = true
+    ok(outcome)
+  except DcutrError as e:
+    trace "Dcutr initiator failed", err = e.msg
+    err(e)
+  except AsyncTimeoutError as e:
+    trace "Dcutr initiator handshake timed out", timeout = self.handshakeTimeout
+    err(newException(DcutrError, "Dcutr initiator handshake timed out", e))
   except LPError as e:
     trace "Unexpected error when Dcutr initiator tried to connect to the remote peer",
       err = e.msg
@@ -169,6 +136,29 @@ proc tryStartSync*(
         e,
       )
     )
+
+proc tryStartSyncWithOutcome*(
+    self: DcutrClient, switch: Switch, remotePeerId: PeerId, addrs: seq[MultiAddress]
+): Future[Result[DcutrOutcome, ref DcutrError]] {.async: (raises: [CancelledError]).} =
+  ## Starts a hole punch with `remotePeerId`, and sends `addrs` as the addresses of
+  ## this node. Keep the relayed connection open unless the outcome is `Upgraded`.
+  let
+    wasDirect = switch.hasDirectConnection(remotePeerId)
+    punched = await self.punch(switch, remotePeerId, addrs)
+  # The peer can also connect during the handshake, and then it refuses the hole punch.
+  if not wasDirect and switch.hasDirectConnection(remotePeerId):
+    return ok(DcutrOutcome.Upgraded)
+  punched
+
+proc tryStartSync*(
+    self: DcutrClient, switch: Switch, remotePeerId: PeerId, addrs: seq[MultiAddress]
+): Future[Result[void, ref DcutrError]] {.async: (raises: [CancelledError]).} =
+  ## `tryStartSyncWithOutcome` for a caller that does not need the outcome.
+  ## A skipped hole punch is also `ok`, so `ok` does not prove a direct connection.
+  let synced = await self.tryStartSyncWithOutcome(switch, remotePeerId, addrs)
+  if synced.isErr():
+    return err(synced.error)
+  ok()
 
 proc startSync*(
     self: DcutrClient, switch: Switch, remotePeerId: PeerId, addrs: seq[MultiAddress]
