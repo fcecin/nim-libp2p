@@ -3,7 +3,7 @@
 
 {.used.}
 
-import std/importutils
+import std/[importutils, sequtils]
 import chronos, random, stew/byteutils
 import lsquic
 import
@@ -16,7 +16,8 @@ import
     muxers/muxer,
     multiaddress,
   ]
-import ../../tools/[unittest, crypto as cryptoTools, multiaddress]
+import
+  ../../tools/[unittest, crypto as cryptoTools, multiaddress, futures, stall_server]
 import ./basic_tests
 import ./cancellation_tests
 import ./stream_tests
@@ -27,6 +28,10 @@ proc quicTransProvider(): Transport {.gcsafe, raises: [].} =
 
 proc streamProvider(conn: RawConn, handle: bool = true): Muxer {.raises: [].} =
   QuicMuxer.tryNew(conn).expect("valid QUIC connection")
+
+proc openUdpSockets(): uint64 =
+  let sockets = getTrackerCounter("datagram.transport")
+  sockets.opened - sockets.closed
 
 const
   addressIP4 = "/ip4/127.0.0.1/udp/0/quic-v1"
@@ -434,6 +439,183 @@ suite "Quic transport":
       serverConn.observedAddr.isSome()
       # a different port than the IPv4 listener means a separate endpoint was used
       extractPort(serverConn.observedAddr.get()) != dialerIPv4Port
+
+  asyncTest "ephemeral dial uses a new socket that closes with the connection":
+    let client = await createQuicTransport(isServer = true)
+    let server = await createQuicTransport(isServer = true)
+    defer:
+      await allFutures(client.stop(), server.stop())
+    let openSockets = openUdpSockets()
+
+    proc dialServer(): Future[(RawConn, RawConn)] {.async.} =
+      let acceptFut = server.accept()
+      let clientConn = await client.dialEphemeral("", server.addrs[0])
+      (clientConn, await acceptFut)
+
+    let
+      (firstConn, firstRemote) = await dialServer()
+      (secondConn, secondRemote) = await dialServer()
+      firstPort = extractPort(firstRemote.observedAddr.get())
+      secondPort = extractPort(secondRemote.observedAddr.get())
+    check:
+      firstPort == extractPort(firstConn.localAddr.get())
+      secondPort == extractPort(secondConn.localAddr.get())
+      firstPort != extractPort(client.addrs[0])
+      secondPort != extractPort(client.addrs[0])
+      firstPort != secondPort
+      openUdpSockets() == openSockets + 2
+
+    await firstConn.close()
+    check:
+      openUdpSockets() == openSockets + 1
+      firstRemote.closed
+      not secondRemote.closed
+
+    await secondConn.close()
+    check openUdpSockets() == openSockets
+    await allFutures(firstRemote.close(), secondRemote.close())
+
+  asyncTest "remote close of an ephemeral dial closes its socket":
+    let client = await createQuicTransport()
+    let server = await createQuicTransport(isServer = true)
+    defer:
+      await allFutures(client.stop(), server.stop())
+    let openSockets = openUdpSockets()
+
+    let acceptFut = server.accept()
+    let clientConn = await client.dialEphemeral("", server.addrs[0])
+    let serverConn = await acceptFut
+    let muxer = await client.upgrade(clientConn, Opt.none(PeerId))
+    defer:
+      await muxer.close()
+
+    await serverConn.close()
+    await clientConn.join()
+    check openUdpSockets() == openSockets
+
+  asyncTest "failed ephemeral dial closes its socket":
+    let client = await createQuicTransport()
+    let server = await createQuicTransport(isServer = true)
+    defer:
+      await allFutures(client.stop(), server.stop())
+    let openSockets = openUdpSockets()
+
+    expect QuicTransportDialError:
+      discard await client.dialEphemeral("", server.addrs[0], Opt.some(PeerId.random()))
+    check openUdpSockets() == openSockets
+
+  asyncTest "ephemeral dial cancelled at any point leaves no socket open":
+    let client = await createQuicTransport()
+    let server = await createQuicTransport(isServer = true)
+    defer:
+      await allFutures(client.stop(), server.stop())
+    let openSockets = openUdpSockets()
+
+    proc cancelAfter(delay: Duration) {.async.} =
+      let dialFut = client.dialEphemeral("", server.addrs[0])
+      # The delays are samples of the time that a handshake takes.
+      await sleepAsync(delay) #nolint
+      await dialFut.cancelAndWait()
+      if dialFut.completed():
+        await dialFut.value().close()
+
+    await allFuturesRaising((0 ..< 20).mapIt(cancelAfter(it.milliseconds)))
+    check openUdpSockets() == openSockets
+
+  asyncTest "stop closes the sockets of ephemeral dials":
+    let client = await createQuicTransport()
+    let server = await createQuicTransport(isServer = true)
+    let stallServer = startQuicStallServer()
+    defer:
+      await allFutures(server.stop(), stallServer.stop())
+    let openSockets = openUdpSockets()
+
+    let conn = await client.dialEphemeral("", server.addrs[0])
+    let stalledDial = client.dialEphemeral("", stallServer.address)
+    await stallServer.waitContacted()
+    # The close of `conn` takes longer than this dial needs to connect.
+    let connectingDial = client.dialEphemeral("", server.addrs[0])
+    check openUdpSockets() == openSockets + 3
+
+    await client.stop()
+    check:
+      openUdpSockets() == openSockets
+      conn.closed
+    await allFutures(stalledDial, connectingDial)
+    check:
+      stalledDial.error of QuicTransportDialError
+      connectingDial.error of QuicTransportDialError
+
+  asyncTest "stop ends when a dial connects while an ephemeral connection closes":
+    let client = await createQuicTransport()
+    let server = await createQuicTransport(isServer = true)
+    defer:
+      await server.stop()
+    let openSockets = openUdpSockets()
+
+    discard await client.dialEphemeral("", server.addrs[0])
+    let dialFut = client.dial("", server.addrs[0])
+    let stopFut = client.stop()
+    let conn = await dialFut
+    check not stopFut.finished()
+
+    # A `stop` that waits for `conn` does not end, and a cancel does not end it.
+    checkUntilTimeout:
+      stopFut.finished()
+    check:
+      openUdpSockets() == openSockets
+      conn.closed
+    await conn.close()
+
+  asyncTest "stop waits for the socket of a cancelled ephemeral dial":
+    let client = await createQuicTransport()
+    let stallServer = startQuicStallServer()
+    defer:
+      await stallServer.stop()
+    let openSockets = openUdpSockets()
+
+    let cancelling = client.dialEphemeral("", stallServer.address).cancelAndWait()
+    # The dial must start to close its socket before `stop` does. The delay is
+    # sufficient for that, and the socket stays open for a longer time.
+    await sleepAsync(10.milliseconds) #nolint
+    await client.stop()
+    check openUdpSockets() == openSockets
+    await cancelling
+
+  asyncTest "stop or cancel as an ephemeral dial connects leaves no socket open":
+    let server = await createQuicTransport(isServer = true)
+    defer:
+      await server.stop()
+    let openSockets = openUdpSockets()
+
+    proc interrupt(depth: int, stops: bool) {.async.} =
+      # Each future inside the dial completes before the one around it. A callback
+      # on it runs after the socket connects and before `dialEphemeral` returns.
+      let client = await createQuicTransport()
+      let dialFut = client.dialEphemeral("", server.addrs[0])
+      var inner = FutureBase(dialFut)
+      for _ in 0 ..< depth:
+        if not inner.internalChild.isNil():
+          inner = inner.internalChild
+      let interrupted = newFuture[void]()
+      inner.addCallback proc(_: pointer) {.gcsafe, raises: [].} =
+        if stops:
+          client.stop().addCallback proc(_: pointer) {.gcsafe, raises: [].} =
+            interrupted.complete()
+        else:
+          dialFut.cancelSoon()
+          interrupted.complete()
+      await interrupted
+
+      await allFutures(dialFut)
+      if not stops and dialFut.completed():
+        await dialFut.value().close()
+
+    var interrupts: seq[Future[void]]
+    for depth in 0 .. 4:
+      interrupts.add([interrupt(depth, stops = true), interrupt(depth, stops = false)])
+    await allFuturesRaising(interrupts)
+    check openUdpSockets() == openSockets
 
   asyncTest "server not accepting":
     let server = await createQuicTransport(isServer = true)

@@ -31,24 +31,60 @@ type AutonatV2Verifier* = ref object of Verifier
   switch: Switch
   client: AutonatV2Client
   negativeQuorum: Positive
+  skipPinholePeers: bool
+  skipLanPeers: bool
 
 proc new*(
     T: typedesc[AutonatV2Verifier],
     switch: Switch,
     client: AutonatV2Client,
     negativeQuorum: Positive = DefaultNegativeQuorum,
+    skipPinholePeers: bool = true,
+    skipLanPeers: bool = true,
 ): T =
   ## The switch must mount `client`, which receives the dial back.
+  ## `skipPinholePeers` does not ask a peer that can dial back through an open connection.
+  ## `skipLanPeers` does not ask a peer that this node dialed at an address without a
+  ## public IP.
   client.setup(switch)
-  T(switch: switch, client: client, negativeQuorum: negativeQuorum)
+  T(
+    switch: switch,
+    client: client,
+    negativeQuorum: negativeQuorum,
+    skipPinholePeers: skipPinholePeers,
+    skipLanPeers: skipLanPeers,
+  )
 
-proc selectPeer(self: AutonatV2Verifier, excluded: openArray[PeerId]): Opt[PeerId] =
-  ## A peer which dialed us proves nothing. It has a path to us already.
+proc canVerify(self: AutonatV2Verifier, peerId: PeerId, testAddr: MultiAddress): bool =
+  ## The dial back must take the same path as a dial from an unknown peer.
+  if AutonatV2DialRequestCodec notin self.switch.peerStore[ProtoBook][peerId]:
+    return false
+
+  # A peer which dialed us proves nothing. It has a path to us already.
+  if self.switch.hasIncomingConn(peerId):
+    return false
+
+  # A relayed connection cannot prove direct internet reachability.
+  if self.switch.hasRelayedConn(peerId):
+    trace "Peer is connected over a circuit relay", peerId, testAddr
+    return false
+
+  if self.skipPinholePeers and self.switch.hasPinhole(peerId, testAddr):
+    trace "Peer can dial back through an open connection", peerId, testAddr
+    return false
+
+  if self.skipLanPeers and self.switch.isInLocalNetwork(peerId):
+    trace "Peer is in the local network", peerId, testAddr
+    return false
+
+  true
+
+proc selectPeer(
+    self: AutonatV2Verifier, excluded: openArray[PeerId], testAddr: MultiAddress
+): Opt[PeerId] =
   self.switch.rng.pickOne(
     self.switch.connectedPeers(Direction.Out).filterIt(
-      it notin excluded and
-        AutonatV2DialRequestCodec in self.switch.peerStore[ProtoBook][it] and
-        not self.switch.hasIncomingConn(it)
+      it notin excluded and self.canVerify(it, testAddr)
     )
   )
 
@@ -88,7 +124,7 @@ method verify*(
       trace "No incoming slots left, skipping verification", address
       return Opt.none(AddrState)
 
-    let peerId = self.selectPeer(asked).valueOr:
+    let peerId = self.selectPeer(asked, address).valueOr:
       trace "No peer to ask", address
       return Opt.none(AddrState)
     asked.add(peerId)

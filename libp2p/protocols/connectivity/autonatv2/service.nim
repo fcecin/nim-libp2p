@@ -27,6 +27,8 @@ type
     enableAddressMapper: bool
     enableDialableCandidates: bool
     negativeQuorum: int
+    skipPinholePeers: bool
+    skipLanPeers: bool
 
   AutonatV2Service* = ref object of Service
     reachabilityObservers*: ReachabilityObservers
@@ -48,13 +50,23 @@ proc new*(
     enableAddressMapper = true,
     enableDialableCandidates = false,
     negativeQuorum: Positive = DefaultNegativeQuorum,
+    skipPinholePeers: bool = true,
+    skipLanPeers: bool = true,
 ): T =
   ## `negativeQuorum` distinct negative replies are required to mark an address unreachable.
+  ## `skipPinholePeers` does not ask a peer that can dial back through an open connection.
+  ## For a QUIC address, this is each peer with a QUIC connection. So a node that has
+  ## only QUIC connections can verify its QUIC addresses only when this is false.
+  ## `skipLanPeers` does not ask a peer that this node dialed at an address without a
+  ## public IP. A private network, where all the peers have such an address, must set
+  ## it to false.
   T(
     scheduleInterval: scheduleInterval,
     enableAddressMapper: enableAddressMapper,
     enableDialableCandidates: enableDialableCandidates,
     negativeQuorum: negativeQuorum,
+    skipPinholePeers: skipPinholePeers,
+    skipLanPeers: skipLanPeers,
   )
 
 proc new*(
@@ -87,7 +99,11 @@ proc addressMapper(
 proc configure(self: AutonatV2Service, switch: Switch) =
   self.addressManager = switch.addressManager
   self.verifier = AutonatV2Verifier.new(
-    switch, self.client, negativeQuorum = self.config.negativeQuorum
+    switch,
+    self.client,
+    negativeQuorum = self.config.negativeQuorum,
+    skipPinholePeers = self.config.skipPinholePeers,
+    skipLanPeers = self.config.skipLanPeers,
   )
 
   self.addressMapper = proc(
