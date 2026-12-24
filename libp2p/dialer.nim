@@ -19,6 +19,7 @@ import
   muxers/muxer,
   multistream,
   connmanager,
+  protocols/connectivity/relay/rconn,
   stream/connection,
   transports/transport,
   nameresolving/nameresolver,
@@ -520,18 +521,22 @@ proc dialAndUpgrade*(
 proc tryReusingConnection(
     self: Dialer, peerId: PeerId, skipUpgrading = false
 ): Opt[Muxer] =
-  ## Select an open connection, and prefer an outgoing one. A closed connection stays
-  ## in the connection manager until its close handler runs.
+  ## Select an open connection, preferring direct over relayed and outgoing over incoming.
+  ## A closed connection stays in the connection manager until its close handler runs.
   let muxers = self.connManager.getConnections(peerId).valueOr(@[])
-  for dir in [Direction.Out, Direction.In]:
-    for muxer in muxers:
-      if muxer.connection.dir != dir or muxer.connection.closed or muxer.connection.atEof:
-        continue
-      if skipUpgrading and muxer in self.upgrading:
-        continue
+  for relayed in [false, true]:
+    for dir in [Direction.Out, Direction.In]:
+      for muxer in muxers:
+        if muxer.connection.dir != dir or muxer.connection.closed or
+            muxer.connection.atEof:
+          continue
+        if muxer.connection.isRelayed() != relayed:
+          continue
+        if skipUpgrading and muxer in self.upgrading:
+          continue
 
-      trace "Reusing existing connection", muxer, direction = $dir
-      return Opt.some(muxer)
+        trace "Reusing existing connection", muxer, direction = $dir, relayed
+        return Opt.some(muxer)
   Opt.none(Muxer)
 
 proc dropUser(self: Dialer, peerId: PeerId, dialLock: DialLock) {.raises: [].} =
