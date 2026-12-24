@@ -3,7 +3,7 @@
 
 {.used.}
 
-import bearssl, chronos, std/[importutils, tables, times], stew/byteutils
+import bearssl, chronos, std/[importutils, sequtils, tables, times], stew/byteutils
 import
   ../../../libp2p/[
     builders,
@@ -16,6 +16,7 @@ import
     signed_envelope,
     peerid,
   ]
+import ../../stubs/relaystub
 import ../../tools/[unittest, crypto, switch_builder, multiaddress, bufferstream]
 
 proc createSwitch(r: Relay = nil, useYamux: bool = false): Switch =
@@ -32,26 +33,11 @@ const
   CabTestCodec = ProtoCodec("/cabtest")
 
 proc createMockRelay(expire: uint64): Switch =
-  let
-    mockRelay = createSwitch()
-    hop = new LPProtocol
-  hop.codec = RelayV2HopCodec
-  hop.handler = proc(
-      stream: Stream, proto: ProtoCodec
-  ) {.async: (raises: [CancelledError]).} =
-    defer:
-      await stream.close()
-    try:
-      discard await stream.readLp(RelayMsgSize)
-      let reply = HopMessage(
-        msgType: Opt.some(HopMessageType.Status),
-        reservation: Opt.some(Reservation(expire: Opt.some(expire))),
-        status: Opt.some(StatusV2.Ok),
-      )
-      await stream.writeLp(encode(reply))
-    except LPStreamError:
-      raiseAssert "mock relay failed to answer RESERVE"
-  mockRelay.mount(hop)
+  let mockRelay = createSwitch()
+  proc ownAddrs(): seq[MultiAddress] =
+    mockRelay.peerInfo.fullAddrs().get()
+
+  mockRelay.mount(HopStub.new(ownAddrs, expire))
   mockRelay
 
 proc tryReserveOnMockRelay(
@@ -396,6 +382,152 @@ suite "Circuit Relay V2":
         rsvp.limitData == ldata
       expect ReservationError:
         discard await cl1.reserve(src2.peerId, addrs)
+
+  suite "Reservation addresses":
+    asyncTeardown:
+      checkTrackers()
+
+    const
+      PublicAddrs = [
+        "/ip4/8.8.8.8/tcp/4001", "/ip4/8.8.8.8/udp/4001/quic-v1",
+        "/ip6/2606:4700:4700::1111/tcp/4001/ws", "/dns4/relay.example.org/tcp/443/wss",
+      ]
+      PrivateAddrs = [
+        "/ip4/127.0.0.1/tcp/4001", "/ip4/10.0.0.7/udp/4001/quic-v1",
+        "/ip4/192.168.1.5/tcp/4001", "/ip4/169.254.1.1/tcp/4001",
+        "/ip4/0.0.0.0/tcp/4001", "/ip6/::1/tcp/4001", "/ip6/fe80::1/tcp/4001",
+        "/ip6/fd00::1/tcp/4001", "/ip6/::ffff:192.168.1.5/tcp/4001",
+      ]
+
+    proc addrsOf(relay: PeerId, addrs: openArray[string]): seq[MultiAddress] =
+      ## `addrs` in the form that `Relay` gives them in a reservation.
+      addrs.mapIt(ma(it & "/p2p/" & $relay))
+
+    proc unusableAddrsOf(relay: PeerId): seq[MultiAddress] =
+      let
+        address = "/ip4/8.8.8.8/tcp/4001"
+        relayPart = "/p2p/" & $relay
+        otherPart = "/p2p/" & $PeerId.random()
+      @[
+        ma(address), # no peer ID
+        ma(address & otherPart), # the peer ID of a different peer
+        ma(address & otherPart & relayPart), # two different peer IDs
+        ma(address & relayPart & "/p2p-circuit"), # a circuit over the relay
+        ma(address & otherPart & "/p2p-circuit" & relayPart), # a circuit to the relay
+        ma(address & "/p2p-circuit" & relayPart), # a circuit over an unknown relay
+        ma(address & relayPart & "/ws"), # a transport after the peer ID
+        ma(relayPart), # no network address
+      ]
+
+    test "filterReservationAddrs keeps only direct addresses of the relay":
+      let
+        relay = PeerId.random()
+        direct = relay.addrsOf(PrivateAddrs) & relay.addrsOf(PublicAddrs)
+        unusable = relay.unusableAddrsOf()
+
+      for address in unusable:
+        checkpoint $address
+        check filterReservationAddrs([address], relay).len == 0
+      check filterReservationAddrs(unusable & direct, relay) == direct
+
+    test "filterReservationAddrs keeps only public addresses of a public relay":
+      let
+        relay = PeerId.random()
+        public = relay.addrsOf(PublicAddrs)
+        private = relay.addrsOf(PrivateAddrs)
+
+      check filterReservationAddrs(private & public, relay, publicRelayOnly = true) ==
+        public
+
+    test "filterReservationAddrs keeps an address that has the relay peer ID two times":
+      # A relay adds its peer ID to an address that a user configured with it.
+      let
+        relay = PeerId.random()
+        repeated = relay.addrsOf(PublicAddrs.mapIt(it & "/p2p/" & $relay))
+
+      for publicRelayOnly in [false, true]:
+        check filterReservationAddrs(repeated, relay, publicRelayOnly) == repeated
+
+    asyncTest "Reserve keeps private addresses of a relay with a private IP address":
+      let
+        cl = RelayClient.new()
+        src = createSwitch(cl)
+        rel = createSwitch()
+        direct = rel.peerId.addrsOf(PrivateAddrs) & rel.peerId.addrsOf(PublicAddrs)
+        answer = rel.peerId.unusableAddrsOf() & direct
+      rel.mount(
+        HopStub.new(
+          proc(): seq[MultiAddress] =
+            answer
+        )
+      )
+      await allFutures(src.start(), rel.start())
+      defer:
+        await allFutures(src.stop(), rel.stop())
+
+      let rsvp = await cl.reserve(rel.peerId, rel.peerAddrs)
+      check rsvp.addrs == direct
+
+    asyncTest "Reserve keeps only public addresses of a relay with a public IP address":
+      let
+        cl = RelayClient.new()
+        src = createSwitch(cl)
+        rel = createSwitch()
+        public = rel.peerId.addrsOf(PublicAddrs)
+        private = rel.peerId.addrsOf(PrivateAddrs)
+      var answer: seq[MultiAddress]
+      rel.mount(
+        HopStub.new(
+          proc(): seq[MultiAddress] =
+            answer
+        )
+      )
+      await allFutures(src.start(), rel.start())
+      defer:
+        await allFutures(src.stop(), rel.stop())
+
+      await src.connect(rel)
+      # A new stream gets its observed address from the connection.
+      let conn = src.connManager.selectMuxer(rel.peerId).connection
+      for remote in ["/ip4/8.8.8.8/tcp/4001", "/ip6/::ffff:8.8.8.8/tcp/4001"]:
+        checkpoint remote
+        conn.observedAddr = Opt.some(ma(remote))
+        answer = private & public
+        let rsvp = await cl.reserve(rel.peerId)
+        check rsvp.addrs == public
+
+        answer = private
+        let refused = await cl.tryReserve(rel.peerId)
+        check refused.isOfError(ReservationFailedCause)
+
+      # Tor gives no observed address.
+      for remote in [Opt.some(ma("/ip4/192.168.1.5/tcp/4001")), Opt.none(MultiAddress)]:
+        checkpoint $remote
+        conn.observedAddr = remote
+        let rsvp = await cl.reserve(rel.peerId)
+        check rsvp.addrs == private
+
+    asyncTest "tryReserve returns a reservation without a usable address as an error":
+      let
+        cl = RelayClient.new()
+        src = createSwitch(cl)
+        rel = createSwitch()
+      var answer: seq[MultiAddress]
+      rel.mount(
+        HopStub.new(
+          proc(): seq[MultiAddress] =
+            answer
+        )
+      )
+      await allFutures(src.start(), rel.start())
+      defer:
+        await allFutures(src.stop(), rel.stop())
+
+      for addrs in [newSeq[MultiAddress](), rel.peerId.unusableAddrsOf()]:
+        checkpoint $addrs.len & " addresses"
+        answer = addrs
+        let res = await cl.tryReserve(rel.peerId, rel.peerAddrs)
+        check res.isOfError(ReservationFailedCause)
 
   for (useYamux, muxName) in [(false, "Mplex"), (true, "Yamux")]:
     let (useYamux, muxName) = (useYamux, muxName) # capture loop vars for the closures
