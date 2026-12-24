@@ -20,7 +20,6 @@ import
   ../../../protocols/protocol,
   ../../../errors,
   ../../../utils/heartbeat,
-  ../../../utils/future,
   ../../../signed_envelope
 
 # TODO:3628
@@ -67,6 +66,7 @@ type Relay* = ref object of LPProtocol
   # RelayV2
   rsvp: Table[PeerId, DateTime]
   reservationLoop: Future[void]
+  onLeftHandler: PeerEventHandler
   reservationTTL*: times.Duration
   heartbeatSleepTime*: uint32
   limit*: Limit
@@ -363,14 +363,31 @@ proc handleStreamV1(
     trace "Unexpected relay handshake", msgType = msg.msgType
     await sendStatus(stream, StatusV1.MalformedMessage)
 
+proc registerLeftHandler(r: Relay) =
+  if r.switch.isNil() or not r.onLeftHandler.isNil():
+    return
+
+  r.onLeftHandler = proc(
+      peerId: PeerId, event: PeerEvent
+  ) {.async: (raises: [CancelledError]).} =
+    if not r.started:
+      return
+    r.rsvp.del(peerId)
+    libp2p_relay_reservations_active.set(r.rsvp.len.int64)
+  r.switch.addPeerEventHandler(r.onLeftHandler, Left)
+
+proc unregisterLeftHandler(r: Relay) =
+  if r.switch.isNil() or r.onLeftHandler.isNil():
+    return
+
+  r.switch.removePeerEventHandler(r.onLeftHandler, Left)
+  r.onLeftHandler = nil
+
 proc setup*(r: Relay, switch: Switch) =
+  r.unregisterLeftHandler()
   r.switch = switch
-  r.switch.addPeerEventHandler(
-    proc(peerId: PeerId, event: PeerEvent) {.async: (raises: [CancelledError]).} =
-      r.rsvp.del(peerId)
-      libp2p_relay_reservations_active.set(r.rsvp.len.int64),
-    Left,
-  )
+  if r.started:
+    r.registerLeftHandler()
 
 func clampReservationTTL*(ttl: times.Duration): times.Duration =
   if ttl > MaxReservationTTL: MaxReservationTTL else: ttl
@@ -438,6 +455,7 @@ method start*(r: Relay) {.async: (raises: [CancelledError]).} =
     return
   r.reservationLoop = r.deletesReservation()
   r.started = true
+  r.registerLeftHandler() # a previous `stop` removed it
   info "Circuit relay service started", protocols = r.codecs
 
 proc shutdown(r: Relay) {.async: (raises: [CancelledError]).} =
@@ -448,6 +466,12 @@ proc shutdown(r: Relay) {.async: (raises: [CancelledError]).} =
   r.rsvp.clear()
   libp2p_relay_reservations_active.set(0)
   await (move r.reservationLoop).cancelAndWait()
+
+  # A `Left` handler can call `stop` while the switch iterates over its handlers.
+  # So this removal comes after the wait.
+  # A `start` during the wait keeps the handler.
+  if not r.started:
+    r.unregisterLeftHandler()
 
 method stop*(r: Relay) {.async: (raises: []).} =
   await noCancel r.shutdown()
