@@ -76,6 +76,7 @@ type
     localPeerId: PeerId
     connManager: ConnManager
     dialLocks: Table[PeerId, DialLock]
+    upgrading: seq[Muxer] ## stored connections that their own dial can still close
     dialTimeout: Duration
     transports: seq[Transport]
     peerStore: PeerStore
@@ -501,13 +502,22 @@ proc dialAndUpgrade*(
   ).valueOr:
     nil
 
-proc tryReusingConnection(self: Dialer, peerId: PeerId): Opt[Muxer] =
-  let muxer = self.connManager.selectMuxer(peerId)
-  if muxer == nil:
-    return Opt.none(Muxer)
+proc tryReusingConnection(
+    self: Dialer, peerId: PeerId, skipUpgrading = false
+): Opt[Muxer] =
+  ## Select an open connection, and prefer an outgoing one. A closed connection stays
+  ## in the connection manager until its close handler runs.
+  let muxers = self.connManager.getConnections(peerId).valueOr(@[])
+  for dir in [Direction.Out, Direction.In]:
+    for muxer in muxers:
+      if muxer.connection.dir != dir or muxer.connection.closed or muxer.connection.atEof:
+        continue
+      if skipUpgrading and muxer in self.upgrading:
+        continue
 
-  trace "Reusing existing connection", muxer, direction = $muxer.connection.dir
-  return Opt.some(muxer)
+      trace "Reusing existing connection", muxer, direction = $dir
+      return Opt.some(muxer)
+  Opt.none(Muxer)
 
 proc dropUser(self: Dialer, peerId: PeerId, dialLock: DialLock) {.raises: [].} =
   ## Drop the entry once nobody holds or waits for it, so the table stays bounded
@@ -544,6 +554,10 @@ proc finishUpgrade(
     self: Dialer, muxed: Muxer, dir: Direction
 ): Future[LPResult[void]] {.async: (raises: [CancelledError]).} =
   ## Store the muxer, learn who is on the other end, and announce the peer.
+  self.upgrading.add(muxed)
+  defer:
+    self.upgrading.keepItIf(it != muxed)
+
   var finished = false
   defer:
     if not finished:
@@ -646,6 +660,13 @@ proc internalConnect(
     return await self.establishConnection(
       peerId, addrs, forceDial, reuseConnection, dir, bypassBackoff
     )
+
+  # Reuse before the lock, because a hole punch or a slow dial can hold the lock until
+  # its timeout. Skip a connection that its own dial can still close, because a cancel
+  # of that dial would also end the stream of this one.
+  if reuseConnection and not forceDial:
+    self.tryReusingConnection(pid, skipUpgrading = true).ifValue(mux):
+      return ok(mux)
 
   # Ensure there's only one in-flight attempt per peer
   let dialLock = await self.acquireDialLock(pid)
