@@ -5,16 +5,28 @@
 
 {.push raises: [].}
 
-import std/[importutils, sequtils]
-import chronos
-import ../../../libp2p/[builders, switch, wire, services/autorelayservice]
+import std/[algorithm, importutils, sequtils, sets, tables]
+import chronos, results
+import
+  ../../../libp2p/[
+    address_manager,
+    builders,
+    connmanager,
+    crypto/crypto,
+    switch,
+    wire,
+    services/autorelayservice,
+  ]
 import ../../../libp2p/services/hpservice {.all.}
-import ../../../libp2p/protocols/connectivity/relay/[relay, client]
+import ../../../libp2p/protocols/connectivity/relay/[relay, client, rconn]
 import ../../../libp2p/protocols/connectivity/dcutr/client as dcutr_client
+import ../../../libp2p/protocols/connectivity/dcutr/[core, server]
 import ../../../libp2p/protocols/connectivity/autonat/[service]
 import ../../../libp2p/nameresolving/[nameresolver, mockresolver]
-import ../../stubs/[autonatclientstub, switchstub]
-import ../../tools/[unittest, futures, resolver, crypto, switch_builder, multiaddress]
+import ../../stubs/[autonatclientstub, dcutrstub, switchstub]
+import
+  ../../tools/
+    [bufferstream, unittest, futures, resolver, crypto, switch_builder, multiaddress]
 
 proc createSwitch(
     r: Relay = nil, nameResolver: NameResolver = nil
@@ -55,6 +67,47 @@ method start(
 
 method stop(self: FailingProbe, switch: Switch) {.async: (raises: [CancelledError]).} =
   inc self.stops
+
+privateAccess(HPService)
+
+type AttemptLog = ref object
+  attempts: seq[(HPUpgradeRole, HPUpgradeMethod, HPUpgradeOutcome)]
+  peers: HashSet[PeerId]
+  lastEnd: Moment
+
+proc record(log: AttemptLog): UpgradeAttemptHandler =
+  proc(
+      peerId: PeerId,
+      role: HPUpgradeRole,
+      methodKind: HPUpgradeMethod,
+      outcome: HPUpgradeOutcome,
+  ) =
+    log.attempts.add((role, methodKind, outcome))
+    log.peers.incl(peerId)
+    log.lastEnd = Moment.now()
+
+proc startUpgrade(net: RelayNetwork, hp: HPService) {.async.} =
+  ## Starts `hp` on `net.private`, and gives it a relayed peer to upgrade.
+  hp.relayCloseGrace = ZeroDuration
+  await hp.start(net.private)
+  await net.connectOverRelay()
+
+proc stop(net: RelayNetwork, hp: HPService) {.async.} =
+  await allFutures(hp.stop(net.private), hp.stop(net.public))
+  await net.stop()
+
+proc refusesPunch(hp: HPService, peerId: PeerId): Future[bool] {.async.} =
+  ## Gives `hp` a silent hole punch stream of `peerId`. To serve it, `hp` would wait.
+  let stream = RelayConnection.new(TestBufferStream.new(), 0, 0)
+  stream.peerId = peerId
+  let served = hp.dcutr.handler(stream, DcutrCodec)
+  defer:
+    await allFutures(served.cancelAndWait(), stream.close())
+  served.finished() and stream.wasResetLocally()
+
+proc orderedKeys(): seq[PrivateKey] =
+  ## Two keys. The first one gives the smaller peer ID.
+  newSeqWith(2, PrivateKey.random()).sortedByIt($PeerId.init(it).get())
 
 suite "Hole Punching":
   teardown:
@@ -444,3 +497,796 @@ suite "Hole Punching":
       raise newException(DialFailedError, "error")
 
     await holePunchingTest(connectStub, nil, Reachable)
+
+  asyncTest "HPService keeps the relayed connection of a peer without a public address":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(onUpgradeAttempt = log.record())
+    defer:
+      await net.stop(hp)
+
+    await net.startUpgrade(hp)
+    checkUntilTimeout:
+      log.attempts.len == 2
+      hp.upgrades.len == 0
+    check:
+      log.attempts ==
+        @[
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Skipped),
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Punch, HPUpgradeOutcome.Skipped),
+        ]
+      net.openConns() == (relayed: 1, direct: 0)
+
+  asyncTest "HPService keeps the relayed connection when the upgrade fails":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(
+        handshakeTimeout = 50.millis,
+        allowPrivateAddrs = true,
+        onUpgradeAttempt = log.record(),
+      )
+    defer:
+      await net.stop(hp)
+    await net.public.mountStarted(ReceiverStub.new())
+    net.private.stubDials()
+
+    await net.startUpgrade(hp)
+    checkUntilTimeout:
+      log.attempts.len == 2
+      hp.upgrades.len == 0
+    check:
+      log.attempts ==
+        @[
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed),
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Punch, HPUpgradeOutcome.Failed),
+        ]
+      net.openConns() == (relayed: 1, direct: 0)
+
+  asyncTest "HPService closes the relayed connection after a hole punch":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+    defer:
+      await net.stop(hp)
+    await net.public.mountStarted(Dcutr.new(net.public, allowPrivateAddrs = true))
+    net.private.stubDials()
+
+    await net.startUpgrade(hp)
+    checkUntilTimeout:
+      net.openConns() == (relayed: 0, direct: 1)
+    check log.attempts ==
+      @[
+        (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed),
+        (HPUpgradeRole.Initiator, HPUpgradeMethod.Punch, HPUpgradeOutcome.Ok),
+      ]
+    await net.waitDirectIdentified()
+
+  asyncTest "HPService reports a hole punch at both peers":
+    let
+      net = await RelayNetwork.start()
+      logs = newSeqWith(2, AttemptLog())
+      services = logs.mapIt(
+        HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = it.record())
+      )
+    defer:
+      await allFutures(services[0].stop(net.private), services[1].stop(net.public))
+      await net.stop()
+    net.private.stubDials()
+
+    await services[1].start(net.public)
+    await net.startUpgrade(services[0])
+    checkUntilTimeout:
+      net.openConns() == (relayed: 0, direct: 1)
+      logs[1].attempts.len == 1
+    check:
+      logs[0].attempts ==
+        @[
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed),
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Punch, HPUpgradeOutcome.Ok),
+        ]
+      logs[0].peers == toHashSet([net.public.peerId])
+      logs[1].attempts ==
+        @[(HPUpgradeRole.Receiver, HPUpgradeMethod.Punch, HPUpgradeOutcome.Ok)]
+      logs[1].peers == toHashSet([net.private.peerId])
+    await net.waitDirectIdentified()
+
+  asyncTest "HPService reports a served hole punch that opens no direct connection":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(
+        connectTimeout = 50.millis,
+        allowPrivateAddrs = true,
+        onUpgradeAttempt = log.record(),
+      )
+      noAddrs = newSeq[MultiAddress]()
+    defer:
+      await net.stop(hp)
+    net.public.stubDials()
+    await hp.start(net.public)
+    await net.connectOverRelay()
+
+    # Without the Sync message, the peer ends the stream after the answer.
+    for (peerAddrs, sendsSync, outcome) in [
+      (noAddrs, true, HPUpgradeOutcome.Skipped),
+      (net.private.peerAddrs, true, HPUpgradeOutcome.Failed),
+      (net.private.peerAddrs, false, HPUpgradeOutcome.Failed),
+    ]:
+      checkpoint "addresses: " & $peerAddrs & ", sends the Sync message: " & $sendsSync
+      log.attempts.setLen(0)
+      let stream = await net.private.startPunch(net.public, peerAddrs)
+      discard await stream.receive(MsgType.Connect)
+      if sendsSync:
+        await stream.send(MsgType.Sync, @[])
+      await stream.close()
+      checkUntilTimeout:
+        log.attempts.len == 1
+        hp.upgrades.len == 0
+      check log.attempts == @[(HPUpgradeRole.Receiver, HPUpgradeMethod.Punch, outcome)]
+
+  asyncTest "HPService without a public address skips a hole punch that it serves":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(onUpgradeAttempt = log.record())
+    defer:
+      await net.stop(hp)
+    await hp.start(net.public)
+    await net.connectOverRelay()
+
+    let stream = await net.private.startPunch(net.public)
+    checkUntilTimeout:
+      log.attempts ==
+        @[(HPUpgradeRole.Receiver, HPUpgradeMethod.Punch, HPUpgradeOutcome.Skipped)]
+    await stream.close()
+
+  asyncTest "HPService ignores a hole punch of a peer with a direct connection":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+    defer:
+      await net.stop(hp)
+    await hp.start(net.public)
+    await net.connectDirectly()
+    check:
+      await hp.refusesPunch(net.private.peerId)
+      log.attempts.len == 0
+    await net.waitDirectIdentified()
+
+  asyncTest "HPService closes the relayed connection when the peer connects directly":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+    defer:
+      await net.stop(hp)
+    let dials = net.private.stubDials(plain = DialBehavior.Hold)
+
+    await net.startUpgrade(hp)
+    await dials.holding.wait()
+    await net.connectDirectly()
+    dials.failHeld.fire()
+    checkUntilTimeout:
+      net.openConns() == (relayed: 0, direct: 1)
+    check log.attempts ==
+      @[(HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Ok)]
+    await net.waitDirectIdentified()
+
+  asyncTest "relayed connection stays open for a grace period after the upgrade":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      closeGrace = 300.millis
+      hp = HPService.new(
+        allowPrivateAddrs = true,
+        onUpgradeAttempt = log.record(),
+        relayCloseGrace = closeGrace,
+      )
+    defer:
+      await net.stop(hp)
+
+    await hp.start(net.private)
+    await net.connectOverRelay()
+    checkUntilTimeout:
+      net.openConns() == (relayed: 0, direct: 1)
+    check:
+      Moment.now() - log.lastEnd >= closeGrace
+      hp.relayCloseGrace == closeGrace
+      HPService.new().relayCloseGrace == 2.seconds
+
+  asyncTest "shouldCloseRelay delays the close of the relayed connection":
+    var
+      mayClose = false
+      checks = 0
+    let
+      net = await RelayNetwork.start()
+      hp = HPService.new(
+        allowPrivateAddrs = true,
+        shouldCloseRelay = proc(conn: RawConn): bool =
+          checks.inc()
+          mayClose and conn.isRelayed(),
+      )
+    defer:
+      await net.stop(hp)
+
+    await net.startUpgrade(hp)
+    checkUntilTimeout:
+      checks >= 2
+    check net.openConns() == (relayed: 1, direct: 1)
+
+    mayClose = true
+    checkUntilTimeout:
+      net.openConns() == (relayed: 0, direct: 1)
+
+  asyncTest "shouldCloseRelay delays the close for a limited time":
+    var checks = 0
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(
+        allowPrivateAddrs = true,
+        shouldCloseRelay = proc(conn: RawConn): bool =
+          checks.inc()
+          false,
+        onUpgradeAttempt = log.record(),
+      )
+    defer:
+      await net.stop(hp)
+    hp.relayCloseTimeout = 300.millis
+
+    await net.startUpgrade(hp)
+    checkUntilTimeout:
+      net.openConns() == (relayed: 0, direct: 1)
+    check:
+      checks > 0
+      Moment.now() - log.lastEnd >= hp.relayCloseTimeout
+
+  asyncTest "HPService keeps the relayed connection when the direct one is lost":
+    var
+      mayClose = false
+      checks = 0
+    let
+      net = await RelayNetwork.start()
+      hp = HPService.new(
+        allowPrivateAddrs = true,
+        shouldCloseRelay = proc(conn: RawConn): bool =
+          checks.inc()
+          mayClose,
+      )
+    defer:
+      await net.stop(hp)
+
+    await net.startUpgrade(hp)
+    checkUntilTimeout:
+      checks >= 1
+    let conns = net.private.connManager.getConnections(net.public.peerId).get()
+    for conn in conns.mapIt(it.connection).filterIt(not it.isRelayed()):
+      await conn.close()
+    mayClose = true
+    checkUntilTimeout:
+      hp.upgrades.len == 0
+    check net.openConns() == (relayed: 1, direct: 0)
+
+  asyncTest "peer that dialed over the relay starts no upgrade":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(onUpgradeAttempt = log.record())
+    defer:
+      await net.stop(hp)
+
+    await hp.start(net.public)
+    # The dial ends after the `Identified` event.
+    await net.connectOverRelay()
+    check:
+      log.attempts.len == 0
+      hp.upgrades.len == 0
+
+  asyncTest "HPService starts no upgrade of a peer with a direct connection":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+    defer:
+      await net.stop(hp)
+    var identified = 0
+    net.private.connManager.addPeerEventHandler(
+      proc(peerId: PeerId, event: PeerEvent) {.async: (raises: [CancelledError]).} =
+        identified.inc(),
+      PeerEventKind.Identified,
+    )
+
+    await hp.start(net.private)
+    await net.connectDirectly()
+    await net.connectOverRelay()
+    checkUntilTimeout:
+      identified == 2
+    check:
+      log.attempts.len == 0
+      hp.upgrades.len == 0
+      net.openConns() == (relayed: 1, direct: 1)
+
+  asyncTest "HPService runs one upgrade for all the connections of a peer":
+    let
+      net = await RelayNetwork.start()
+      hp = HPService.new(allowPrivateAddrs = true)
+    defer:
+      await net.stop(hp)
+    var identified, disconnected = 0
+    net.private.connManager.addPeerEventHandler(
+      proc(peerId: PeerId, event: PeerEvent) {.async: (raises: [CancelledError]).} =
+        identified.inc(),
+      PeerEventKind.Identified,
+    )
+    net.private.connManager.addConnEventHandler(
+      proc(peerId: PeerId, event: ConnEvent) {.async: (raises: [CancelledError]).} =
+        disconnected.inc(),
+      ConnEventKind.Disconnected,
+    )
+    let dials = net.private.stubDials(plain = DialBehavior.Hold)
+    await net.startUpgrade(hp)
+    await net.connectOverRelay()
+    checkUntilTimeout:
+      identified == 2
+    check dials.dialed.len == 1
+
+    let conns = net.private.connManager.getConnections(net.public.peerId).get()
+    await conns[0].connection.close()
+    checkUntilTimeout:
+      disconnected == 1
+    check:
+      hp.upgrades.len == 1
+      net.openConns() == (relayed: 1, direct: 0)
+
+  asyncTest "HPService without AutoNAT and AutoRelay only runs DCUtR":
+    let
+      node = createSwitch()
+      hp = HPService.new()
+    await node.start()
+    defer:
+      await node.stop()
+    for transport in node.transports:
+      transport.networkReachability = NetworkReachability.Reachable
+
+    await hp.start(node)
+    check:
+      DcutrCodec in node.peerInfo.protocols
+      hp.reachabilityObservers.isNil()
+      node.transports.allIt(it.networkReachability == NetworkReachability.Reachable)
+    await hp.stop(node)
+    check:
+      DcutrCodec notin node.peerInfo.protocols
+      node.transports.allIt(it.networkReachability == NetworkReachability.Reachable)
+
+  test "HPService needs a source of the reachability to run AutoRelay":
+    let relay = AutoRelayService.new(1, RelayClient.new(), nil, rng())
+    expect AssertionDefect:
+      discard HPService.new(autoRelayService = relay)
+
+  asyncTest "HPService without AutoRelay gives the reachability to the transports":
+    let
+      node = createSwitch()
+      observers = ReachabilityObservers.new()
+      hp = HPService.new(observers = observers)
+    await node.start()
+    defer:
+      await node.stop()
+
+    await hp.start(node)
+    for reachability in [
+      NetworkReachability.NotReachable, NetworkReachability.Reachable
+    ]:
+      await observers.notify(reachability, Opt.none(float))
+      check node.transports.allIt(it.networkReachability == reachability)
+    await hp.stop(node)
+    check observers.len == 0
+
+  asyncTest "HPService refuses a hole punch of a peer with a larger peer ID during its own":
+    let
+      keys = orderedKeys()
+      net = await RelayNetwork.start(Opt.some(keys[0]), Opt.some(keys[1]))
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+    defer:
+      await net.stop(hp)
+    await net.public.mountStarted(ReceiverStub.new(Opt.some(net.public.peerAddrs)))
+    let dials = net.private.stubDials(coordinated = DialBehavior.Hold)
+    await net.startUpgrade(hp)
+    await dials.holding.wait()
+
+    check:
+      await hp.refusesPunch(net.public.peerId)
+      dials.held == 1
+      log.attempts ==
+        @[(HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed)]
+
+  asyncTest "HPService serves a hole punch of a peer with a smaller peer ID during its own":
+    let
+      keys = orderedKeys()
+      net = await RelayNetwork.start(Opt.some(keys[1]), Opt.some(keys[0]))
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+      receiver = ReceiverStub.new(Opt.some(net.public.peerAddrs))
+    defer:
+      await net.stop(hp)
+    await net.public.mountStarted(receiver)
+    let dials = net.private.stubDials(coordinated = DialBehavior.Hold)
+    await net.startUpgrade(hp)
+    await dials.holding.wait()
+
+    let stream = await net.public.startPunch(net.private)
+    let answer = await stream.receive(MsgType.Connect)
+    await receiver.ended.wait()
+    check:
+      answer.addrs == net.private.peerAddrs
+      receiver.endError of LPStreamResetError
+      dials.held == 0
+
+    await stream.send(MsgType.Sync, @[])
+    await dials.holding.wait()
+    check:
+      dials.dialed[^1] == net.public.peerAddrs
+      hp.upgrades.len == 1
+      log.attempts ==
+        @[(HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed)]
+    await stream.close()
+
+  asyncTest "hole punch of the peer does not stop the close of the relayed connection":
+    var
+      mayClose = false
+      checks = 0
+    let
+      keys = orderedKeys()
+      net = await RelayNetwork.start(Opt.some(keys[1]), Opt.some(keys[0]))
+      hp = HPService.new(
+        allowPrivateAddrs = true,
+        shouldCloseRelay = proc(conn: RawConn): bool =
+          checks.inc()
+          mayClose,
+      )
+    defer:
+      await net.stop(hp)
+    await net.startUpgrade(hp)
+    checkUntilTimeout:
+      checks >= 1
+
+    check await hp.refusesPunch(net.public.peerId)
+    mayClose = true
+    checkUntilTimeout:
+      net.openConns() == (relayed: 0, direct: 1)
+
+  asyncTest "one hole punch works when both peers start one":
+    let
+      net = await RelayNetwork.start(maxConnsPerPeer = 4)
+      services = newSeqWith(2, HPService.new(allowPrivateAddrs = true))
+    defer:
+      await allFutures(services[0].stop(net.private), services[1].stop(net.public))
+      await net.stop()
+    for (hp, switch) in [(services[0], net.private), (services[1], net.public)]:
+      switch.stubDials(coordinated = DialBehavior.Real)
+      hp.relayCloseGrace = ZeroDuration
+      await hp.start(switch)
+
+    await allFuturesRaising(
+      net.connectOverRelay(net.public, net.private),
+      net.connectOverRelay(net.private, net.public),
+    )
+    checkUntilTimeout:
+      net.openConns() == (relayed: 0, direct: 1)
+
+  asyncTest "HPService serves one hole punch of a peer at a time":
+    let
+      # This peer has priority over `net.public`, so the tie-break refuses nothing.
+      keys = orderedKeys()
+      net = await RelayNetwork.start(Opt.some(keys[0]), Opt.some(keys[1]))
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+    defer:
+      await net.stop(hp)
+    let dials = net.public.stubDials(coordinated = DialBehavior.Hold)
+    await hp.start(net.public)
+    await net.connectOverRelay()
+
+    let served = await net.private.startPunch(net.public)
+    discard await served.receive(MsgType.Connect)
+    check:
+      await hp.refusesPunch(net.private.peerId)
+      log.attempts.len == 0
+
+    await served.send(MsgType.Sync, @[])
+    await dials.holding.wait()
+    await served.close()
+
+  asyncTest "stopping HPService ends its upgrade and keeps the relayed connection":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+    defer:
+      await net.stop()
+    let dials = net.private.stubDials(plain = DialBehavior.Hold)
+    await net.startUpgrade(hp)
+    await dials.holding.wait()
+
+    await hp.stop(net.private)
+    check:
+      dials.held == 0
+      log.attempts.len == 0
+      net.openConns() == (relayed: 1, direct: 0)
+
+  asyncTest "stopping HPService ends the hole punch that it serves":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+    defer:
+      await net.stop()
+    let dials = net.public.stubDials(coordinated = DialBehavior.Hold)
+    await hp.start(net.public)
+    await net.connectOverRelay()
+    let stream = await net.private.startPunch(net.public)
+    discard await stream.receive(MsgType.Connect)
+    await stream.send(MsgType.Sync, @[])
+    await dials.holding.wait()
+
+    await hp.stop(net.public)
+    check:
+      dials.held == 0
+      log.attempts.len == 0
+      net.openConns() == (relayed: 1, direct: 0)
+    expect LPStreamResetError:
+      discard await stream.readLp(1024)
+    await stream.close()
+
+  asyncTest "stopping HPService removes its event handlers":
+    privateAccess(ConnManager)
+    let
+      node = createSwitch()
+      hp = HPService.new()
+    proc handlerCounts(): seq[int] =
+      node.connManager.peerEvents.mapIt(it.len) &
+        node.connManager.connEvents.mapIt(it.len)
+
+    await node.start()
+    defer:
+      await node.stop()
+    let before = handlerCounts()
+    await hp.start(node)
+    check handlerCounts() != before
+    await hp.stop(node)
+    check handlerCounts() == before
+
+  asyncTest "stopped HPService serves no hole punch":
+    let
+      node = createSwitch()
+      hp = HPService.new()
+    await node.start()
+    defer:
+      await node.stop()
+    await hp.start(node)
+    let dcutr = hp.dcutr
+    await hp.stop(node)
+
+    let
+      stream = RelayConnection.new(TestBufferStream.new(), 0, 0)
+      served = dcutr.handler(stream, DcutrCodec)
+    check served.finished()
+    await allFutures(served.cancelAndWait(), stream.close())
+
+  asyncTest "disconnected peer ends the upgrade of HPService":
+    let
+      net = await RelayNetwork.start()
+      hp = HPService.new(allowPrivateAddrs = true)
+    defer:
+      await net.stop(hp)
+    let dials = net.private.stubDials(plain = DialBehavior.Hold)
+    await net.startUpgrade(hp)
+    await dials.holding.wait()
+
+    await net.public.disconnect(net.private.peerId)
+    checkUntilTimeout:
+      dials.held == 0
+      hp.upgrades.len == 0
+
+  asyncTest "peer that disconnects during the handshake gives no outcome":
+    # The stream of the hole punch ends before the event of the disconnect.
+    for muxer in TestMuxer:
+      for role in HPUpgradeRole:
+        checkpoint $muxer & ", " & $role
+        let
+          net = await RelayNetwork.start(muxer = muxer)
+          log = AttemptLog()
+          hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+        defer:
+          await net.stop(hp)
+        var expected: typeof(log.attempts)
+        case role
+        of HPUpgradeRole.Initiator:
+          let receiver = ReceiverStub.new()
+          await net.public.mountStarted(receiver)
+          net.private.stubDials()
+          await net.startUpgrade(hp)
+          await receiver.connected.wait()
+          await net.public.disconnect(net.private.peerId)
+          expected = @[(role, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed)]
+        of HPUpgradeRole.Receiver:
+          await hp.start(net.public)
+          await net.connectOverRelay()
+          let stream = await net.private.startPunch(net.public)
+          discard await stream.receive(MsgType.Connect)
+          await net.private.disconnect(net.public.peerId)
+          await stream.close()
+
+        check hp.upgradeTasks.len == 1
+        checkUntilTimeout:
+          hp.upgradeTasks.allIt(it.finished())
+        check log.attempts == expected
+
+  asyncTest "peer that disconnects before Joined ends the hole punch that HPService serves":
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(allowPrivateAddrs = true, onUpgradeAttempt = log.record())
+      joins = newAsyncEvent()
+      waitForJoins = proc(
+          peerId: PeerId, event: ConnEvent
+      ) {.async: (raises: [CancelledError]).} =
+        await joins.wait()
+    defer:
+      await net.stop(hp)
+    let dials = net.public.stubDials(coordinated = DialBehavior.Hold)
+    await hp.start(net.public)
+    net.public.connManager.addConnEventHandler(waitForJoins, ConnEventKind.Connected)
+    let connected = net.connectOverRelay()
+    checkUntilTimeout:
+      net.openConns() == (relayed: 1, direct: 0)
+
+    let stream = await net.private.startPunch(net.public)
+    discard await stream.receive(MsgType.Connect)
+    await stream.send(MsgType.Sync, @[])
+    await dials.holding.wait()
+    check not connected.finished()
+
+    await net.private.disconnect(net.public.peerId)
+    checkUntilTimeout:
+      dials.held == 0
+      hp.upgrades.len == 0
+    check log.attempts.len == 0
+    joins.fire()
+    await allFutures(connected, stream.close())
+
+  asyncTest "HPService applies its address policy to each dial and each message":
+    let
+      own = toSeq(1 .. 2).mapIt(ma("/ip4/127.0.0." & $it & "/tcp/4001"))
+      peer = toSeq(3 .. 4).mapIt(ma("/ip4/127.0.0." & $it & "/tcp/4001"))
+      net = await RelayNetwork.start()
+      hp = HPService.new(
+        addressPolicy = proc(ma: MultiAddress): bool =
+          ma in [own[0], peer[0]],
+        connectTimeout = 50.millis,
+        allowPrivateAddrs = true,
+      )
+      receiver = ReceiverStub.new(Opt.some(peer))
+    defer:
+      await net.stop(hp)
+    await net.public.mountStarted(receiver)
+    for (switch, addrs) in [(net.private, own), (net.public, peer)]:
+      switch.addressManager.setAnnouncedAddrs(addrs)
+      await switch.refreshAddresses()
+    # The policy refuses the best address, so the next source of addresses applies.
+    net.private.addressManager.add(own[1], AddrSource.ExplicitIp)
+    net.private.addressManager.update(own[1], AddrState.Confirmed)
+
+    let dials = net.private.stubDials()
+    await net.startUpgrade(hp)
+    await receiver.synced.wait()
+    checkUntilTimeout:
+      hp.upgrades.len == 0
+    check:
+      receiver.connectMsg.addrs == own[0 .. 0]
+      dials.dialed == @[peer[0 .. 0], peer[0 .. 0]]
+
+    let stream = await net.public.startPunch(net.private)
+    let answer = await stream.receive(MsgType.Connect)
+    await stream.send(MsgType.Sync, @[])
+    expect LPStreamResetError:
+      discard await stream.readLp(1024)
+    await stream.close()
+    check:
+      answer.addrs == own[0 .. 0]
+      dials.dialed == @[peer[0 .. 0], peer[0 .. 0], peer[0 .. 0]]
+
+  asyncTest "HPService limits the hole punch streams of its peers":
+    let
+      node = createSwitch()
+      (peer, otherPeer) = (PeerId.random(), PeerId.random())
+    await node.start()
+    defer:
+      await node.stop()
+
+    # Each limit applies alone, and 0 is no limit.
+    for (total, perPeer, acceptsPeer, acceptsOther) in [
+      (0, 0, true, true), (0, 1, false, true), (1, 0, false, false), (2, 1, false, true)
+    ]:
+      checkpoint "total: " & $total & ", for each peer: " & $perPeer
+      let hp = HPService.new(
+        maxIncomingStreamsTotal = total, maxIncomingStreamsPerPeer = perPeer
+      )
+      await hp.start(node)
+      check:
+        hp.dcutr.reserveIncoming(peer)
+        hp.dcutr.canAcceptIncoming(peer) == acceptsPeer
+        hp.dcutr.canAcceptIncoming(otherPeer) == acceptsOther
+      hp.dcutr.releaseIncoming(peer)
+      await hp.stop(node)
+
+  asyncTest "HPService limits the time of a silent initiator",
+    timeout = BelowDefaultTimeouts:
+    let
+      node = createSwitch()
+      log = AttemptLog()
+      hp = HPService.new(handshakeTimeout = 20.millis, onUpgradeAttempt = log.record())
+      stream = RelayConnection.new(TestBufferStream.new(), 0, 0)
+    await node.start()
+    await hp.start(node)
+    defer:
+      await hp.stop(node)
+      await node.stop()
+
+    await hp.dcutr.handler(stream, DcutrCodec)
+    check:
+      stream.wasResetLocally()
+      log.attempts ==
+        @[(HPUpgradeRole.Receiver, HPUpgradeMethod.Punch, HPUpgradeOutcome.Failed)]
+
+  asyncTest "HPService limits the time of each dial", timeout = BelowDefaultTimeouts:
+    let
+      net = await RelayNetwork.start()
+      log = AttemptLog()
+      hp = HPService.new(
+        connectTimeout = 50.millis,
+        allowPrivateAddrs = true,
+        onUpgradeAttempt = log.record(),
+      )
+    defer:
+      await net.stop(hp)
+    await net.public.mountStarted(ReceiverStub.new(Opt.some(net.public.peerAddrs)))
+    let dials =
+      net.private.stubDials(plain = DialBehavior.Hold, coordinated = DialBehavior.Hold)
+
+    await net.startUpgrade(hp)
+    checkUntilTimeout:
+      log.attempts.len == 2
+      hp.upgrades.len == 0
+    check:
+      log.attempts ==
+        @[
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed),
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Punch, HPUpgradeOutcome.Failed),
+        ]
+      dials.dialed.len == 2
+
+    let stream = await net.public.startPunch(net.private)
+    discard await stream.receive(MsgType.Connect)
+    await stream.send(MsgType.Sync, @[])
+    expect LPStreamResetError:
+      discard await stream.readLp(1024)
+    await stream.close()
+    check dials.dialed.len == 3
+
+  asyncTest "HPService does not hold the Identified event during an upgrade":
+    privateAccess(Switch)
+    let
+      net = await RelayNetwork.start()
+      hp = HPService.new(allowPrivateAddrs = true)
+    defer:
+      await net.stop(hp)
+    let dials = net.private.stubDials(plain = DialBehavior.Hold)
+    await net.startUpgrade(hp)
+    checkUntilTimeout:
+      dials.held == 1
+      Switch(net.private).pendingUpgrades == 0

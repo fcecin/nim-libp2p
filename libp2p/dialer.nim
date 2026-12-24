@@ -189,9 +189,12 @@ proc dialAndUpgrade*(
   self.dialBackoff.ifValue(backoff):
     backoff.recordSuccess(backoffKey(addrs, peerId))
 
-  let filtered = self.peerStore.addressPolicy.filterAddrs(@[addrs])
-  if filtered.len > 0:
-    self.peerStore[AddressBook].markConnected(mux.connection.peerId, filtered[0])
+  # A coordinated dial goes through a NAT mapping that closes again, so its address
+  # is no proof for a later dial.
+  if not bypassBackoff:
+    let filtered = self.peerStore.addressPolicy.filterAddrs(@[addrs])
+    if filtered.len > 0:
+      self.peerStore[AddressBook].markConnected(mux.connection.peerId, filtered[0])
 
   mux
 
