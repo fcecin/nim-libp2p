@@ -25,6 +25,25 @@ proc isGlobalIP*(ip: IpAddress): bool {.raises: [].} =
   ## Globally routable address of either family, so an IPv6 ULA is not global.
   initTAddress(ip, Port(0)).isGlobal()
 
+func unmapIPv4*(ip: IpAddress): IpAddress =
+  ## The IPv4 address inside an IPv4-mapped IPv6 one, e.g. `::ffff:1.2.3.4`. Each
+  ## other address stays the same.
+  let address = initTAddress(ip, Port(0))
+  if address.isV4Mapped():
+    address.toIPv4().toIpAddress()
+  else:
+    ip
+
+func networkGroup*(ip: IpAddress): string =
+  ## What casts one vote, as in go-libp2p. It is one IPv4 address, or one IPv6 /56,
+  ## because one host can hold all the addresses of a /56.
+  let host = ip.unmapIPv4()
+  case host.family
+  of IpAddressFamily.IPv4:
+    "ip4/" & $host.address_v4
+  of IpAddressFamily.IPv6:
+    "ip6/" & $host.address_v6[0 .. 6]
+
 proc primaryIPAddrTo(probe: IpAddress): Result[IpAddress, string] {.raises: [].} =
   ## Source address the routing table picks for ``probe``. No traffic is sent.
   try:

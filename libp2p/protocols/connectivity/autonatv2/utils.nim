@@ -13,9 +13,10 @@ import
   ../../../peerid,
   ./types
 
-proc hasEnoughIncomingSlots*(switch: Switch): bool =
+proc hasEnoughIncomingSlots*(switch: Switch, dialBacks: Positive = 1): bool =
+  ## True when `dialBacks` peers can dial us back at the same time.
   # a margin, because a peer can connect to us while we wait for the dial back
-  switch.connManager.availableSlots(In) >= 2
+  switch.connManager.availableSlots(In) > dialBacks
 
 proc hasIncomingConn*(switch: Switch, peerId: PeerId): bool =
   not switch.connManager.selectMuxer(peerId, In).isNil()

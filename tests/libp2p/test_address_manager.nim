@@ -19,6 +19,8 @@ proc makeManager(
     verifyInterval = DefaultVerifyInterval,
     verifyTimeout = DefaultVerifyTimeout,
     verifier: Verifier = nil,
+    unconfirmThreshold: Positive = DefaultUnconfirmThreshold,
+    announceUnverifiedAutonat = false,
 ): AddressManager =
   let manager = AddressManager.new(
     AddressManagerConfig(
@@ -26,6 +28,8 @@ proc makeManager(
       minCount: minCount,
       verifyInterval: verifyInterval,
       verifyTimeout: verifyTimeout,
+      unconfirmThreshold: unconfirmThreshold,
+      announceUnverifiedAutonat: announceUnverifiedAutonat,
     )
   )
   manager.verifier = verifier
@@ -75,6 +79,14 @@ type
     delay: Duration
     slow: seq[MultiAddress] ## the addresses `delay` applies to, all when empty
 
+  ScriptedVerifier = ref object of Verifier
+    script: seq[Opt[AddrState]] ## one verdict for each run, then none
+    runs: int
+
+  GatedVerifier = ref object of Verifier ## refutes each address once the gate opens
+    gate: AsyncEvent
+    waiting: bool
+
 func verdict(address: MultiAddress, state: AddrState): Verdict =
   Verdict(address: address, state: state)
 
@@ -98,6 +110,40 @@ method verify(
     if verdict.address == address:
       return Opt.some(verdict.state)
   Opt.none(AddrState)
+
+func stateOf(self: AddressManager, address: MultiAddress): Opt[AddrState] =
+  for candidate in self.candidates():
+    if candidate.address == address:
+      return Opt.some(candidate.state)
+  Opt.none(AddrState)
+
+func scriptOf(verdicts: openArray[AddrState]): seq[Opt[AddrState]] =
+  ## `Unverified` stands for an inconclusive verdict.
+  verdicts.mapIt(
+    if it == AddrState.Unverified:
+      Opt.none(AddrState)
+    else:
+      Opt.some(it)
+  )
+
+method verify(
+    self: ScriptedVerifier, address: MultiAddress
+): Future[Opt[AddrState]] {.async: (raises: [CancelledError]).} =
+  let run = self.runs
+  self.runs.inc()
+  if run < self.script.len:
+    self.script[run]
+  else:
+    Opt.none(AddrState)
+
+method verify(
+    self: GatedVerifier, address: MultiAddress
+): Future[Opt[AddrState]] {.async: (raises: [CancelledError]).} =
+  self.waiting = true
+  defer:
+    self.waiting = false
+  await self.gate.wait()
+  Opt.some(AddrState.Unreachable)
 
 proc interfaceProvider(hosts: seq[string]): NetworkInterfaceProvider =
   proc(addrFamily: AddressFamily): seq[InterfaceAddress] {.gcsafe, raises: [].} =
@@ -1028,6 +1074,105 @@ suite "AddressManager verification":
     checkUntilTimeout:
       verifier.timesAsked(firstIp4) >= 2
 
+  asyncTest "a confirmed address stays until its failures in a row reach the threshold":
+    const
+      Success = AddrState.Confirmed
+      Failure = AddrState.Unreachable
+      Inconclusive = AddrState.Unverified
+    let address = ma("/ip4/1.2.3.4/tcp/1")
+
+    for (threshold, verdicts, expected) in [
+      (DefaultUnconfirmThreshold, @[Success, Failure], AddrState.Unreachable),
+      (2, @[Success, Failure], AddrState.Confirmed),
+      (2, @[Success, Failure, Failure], AddrState.Unreachable),
+      (2, @[Success, Failure, Success, Failure], AddrState.Confirmed),
+      (2, @[Success, Failure, Inconclusive], AddrState.Confirmed),
+      (2, @[Success, Failure, Inconclusive, Failure], AddrState.Unreachable),
+      # a new confirmation starts a new count
+      (2, @[Success, Failure, Failure, Success, Failure], AddrState.Confirmed),
+      # one failure is sufficient for an address which no peer confirmed
+      (2, @[Failure], AddrState.Unreachable),
+      (3, @[Success, Failure, Failure], AddrState.Confirmed),
+      (3, @[Success, Failure, Failure, Failure], AddrState.Unreachable),
+    ]:
+      checkpoint("threshold " & $threshold & " after " & $verdicts)
+      let
+        verifier = ScriptedVerifier(script: scriptOf(verdicts))
+        manager = makeManager(
+          verifyInterval = VerifyInterval,
+          verifier = verifier,
+          unconfirmThreshold = threshold,
+        )
+      startAndDeferStop(manager)
+      manager.add(address, AddrSource.Upnp)
+
+      # the run after the script starts when the last verdict is applied
+      checkUntilTimeout:
+        verifier.runs > verifier.script.len
+      check manager.stateOf(address) == expected
+
+  asyncTest "a confirmed identify guess is refuted at the threshold only":
+    let
+      guess = ma("/ip4/8.8.8.8/tcp/1")
+      verifier =
+        ScriptedVerifier(script: scriptOf([AddrState.Confirmed, AddrState.Unreachable]))
+      manager = makeManager(
+        verifyInterval = VerifyInterval, verifier = verifier, unconfirmThreshold = 2
+      )
+
+    startAndDeferStop(manager)
+    manager.add(guess, AddrSource.Identify)
+    checkUntilTimeout:
+      verifier.runs > verifier.script.len
+    check manager.stateOf(guess) == AddrState.Confirmed
+
+    verifier.runs = 0
+    verifier.script = scriptOf([AddrState.Unreachable])
+    checkUntilTimeout:
+      manager.stateOf(guess).isNone()
+    check manager.reachability() == NetworkReachability.NotReachable
+
+  asyncTest "a new verifier starts a new count of the failures":
+    let
+      address = ma("/ip4/1.2.3.4/tcp/1")
+      first =
+        ScriptedVerifier(script: scriptOf([AddrState.Confirmed, AddrState.Unreachable]))
+      second = ScriptedVerifier(script: scriptOf([AddrState.Unreachable]))
+      manager = makeManager(
+        verifyInterval = VerifyInterval, verifier = first, unconfirmThreshold = 2
+      )
+
+    startAndDeferStop(manager)
+    manager.add(address, AddrSource.Upnp)
+    checkUntilTimeout:
+      first.runs > first.script.len
+
+    manager.verifier = nil
+    manager.verifier = second
+    checkUntilTimeout:
+      second.runs > second.script.len
+    check manager.stateOf(address) == AddrState.Confirmed
+
+  asyncTest "a verdict which arrives when the verifier goes is not applied":
+    let
+      address = ma("/ip4/1.2.3.4/tcp/1")
+      verifier = GatedVerifier(gate: newAsyncEvent())
+      manager = makeManager(verifyInterval = VerifyInterval, verifier = verifier)
+
+    startAndDeferStop(manager)
+    manager.add(address, AddrSource.Upnp)
+    manager.update(address, AddrState.Confirmed)
+    checkUntilTimeout:
+      verifier.waiting
+
+    # the verdict is ready, and the manager did not read it yet
+    verifier.gate.fire()
+    manager.verifier = nil
+    checkUntilTimeout:
+      not verifier.waiting
+    await sleepAsync(VerifyInterval) #nolint nothing signals that a verdict is dropped
+    check manager.stateOf(address) == AddrState.Confirmed
+
   asyncTest "observations become candidates when derivation is enabled":
     let
       listenAddr = ma("/ip4/192.168.0.2/tcp/1")
@@ -1520,6 +1665,58 @@ suite "AddressManager address mapper":
     await resolveAndPublish(manager, peerInfo)
 
     check mappedAddr in peerInfo.current.addrs
+
+  asyncTest "an AutoNAT mapper guess is announced before its verdict when configured":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      mappedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      verifier = makeStubVerifier()
+      manager = makeManager(
+        verifyInterval = VerifyInterval,
+        verifier = verifier,
+        announceUnverifiedAutonat = true,
+      )
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(addingMapper(@[mappedAddr]), AddrSource.Autonat)
+    await resolveAndPublish(manager, peerInfo)
+    # an inconclusive verdict keeps the guess unverified
+    checkUntilTimeout:
+      verifier.timesAsked(mappedAddr) >= 2
+    await resolveAndPublish(manager, peerInfo)
+    check:
+      manager.stateOf(mappedAddr) == AddrState.Unverified
+      peerInfo.current.addrs == @[listenAddr, mappedAddr]
+
+    verifier.verdicts = @[verdict(mappedAddr, AddrState.Unreachable)]
+    checkUntilTimeout:
+      manager.stateOf(mappedAddr) == AddrState.Unreachable
+    await resolveAndPublish(manager, peerInfo)
+    check peerInfo.current.addrs == @[listenAddr]
+
+    verifier.verdicts = @[verdict(mappedAddr, AddrState.Confirmed)]
+    checkUntilTimeout:
+      manager.stateOf(mappedAddr) == AddrState.Confirmed
+    await resolveAndPublish(manager, peerInfo)
+    check peerInfo.current.addrs == @[listenAddr, mappedAddr]
+
+  asyncTest "an identify guess waits for its verdict whatever the AutoNAT guesses do":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      guess = ma("/ip4/1.2.3.4/tcp/1")
+      manager =
+        makeManager(verifier = makeStubVerifier(), announceUnverifiedAutonat = true)
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.add(guess, AddrSource.Identify)
+    await resolveAndPublish(manager, peerInfo)
+    check peerInfo.current.addrs == @[listenAddr]
+
+    check manager.update(guess, AddrState.Confirmed)
+    await resolveAndPublish(manager, peerInfo)
+    check peerInfo.current.addrs == @[listenAddr, guess]
 
   asyncTest "without a verifier (AutoNAT v1), an AutoNAT mapper guess is announced":
     let

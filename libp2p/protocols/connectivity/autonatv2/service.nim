@@ -27,6 +27,9 @@ type
     enableAddressMapper: bool
     enableDialableCandidates: bool
     negativeQuorum: int
+    positiveQuorum: int
+    groupByIp: bool
+    parallelQueries: bool
 
   AutonatV2Service* = ref object of Service
     reachabilityObservers*: ReachabilityObservers
@@ -48,13 +51,21 @@ proc new*(
     enableAddressMapper = true,
     enableDialableCandidates = false,
     negativeQuorum: Positive = DefaultNegativeQuorum,
+    positiveQuorum: Positive = DefaultPositiveQuorum,
+    groupByIp = true,
+    parallelQueries = true,
 ): T =
-  ## `negativeQuorum` distinct negative replies are required to mark an address unreachable.
+  ## `positiveQuorum` distinct positive replies are required to confirm an address,
+  ## and `negativeQuorum` distinct negative replies to mark it unreachable.
+  ## `AutonatV2Verifier.new` describes `groupByIp` and `parallelQueries`.
   T(
     scheduleInterval: scheduleInterval,
     enableAddressMapper: enableAddressMapper,
     enableDialableCandidates: enableDialableCandidates,
     negativeQuorum: negativeQuorum,
+    positiveQuorum: positiveQuorum,
+    groupByIp: groupByIp,
+    parallelQueries: parallelQueries,
   )
 
 proc new*(
@@ -87,7 +98,12 @@ proc addressMapper(
 proc configure(self: AutonatV2Service, switch: Switch) =
   self.addressManager = switch.addressManager
   self.verifier = AutonatV2Verifier.new(
-    switch, self.client, negativeQuorum = self.config.negativeQuorum
+    switch,
+    self.client,
+    negativeQuorum = self.config.negativeQuorum,
+    positiveQuorum = self.config.positiveQuorum,
+    groupByIp = self.config.groupByIp,
+    parallelQueries = self.config.parallelQueries,
   )
 
   self.addressMapper = proc(
