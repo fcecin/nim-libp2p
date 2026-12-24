@@ -948,6 +948,55 @@ suite "Dialer":
       await dialer.connect(peerId, fresh, bypassBackoff = true)
     check transport.dialedAddrs.len == 3
 
+  asyncTest "A dial that bypasses the backoff puts nothing on backoff":
+    for ranked in [false, true]:
+      checkpoint "ranked: " & $ranked
+      let
+        transport = FailingDialTransport.new(Upgrade(), rng())
+        dialer =
+          makeDialer(transport, nil, ranked, dialBackoff = Opt.some(ImmediateBackoff))
+        peerId = PeerId.random()
+        addrs = @[ma("/memorytransport/addr-0"), ma("/memorytransport/addr-1")]
+        bypassed = transport.dialedBy:
+          await dialer.connect(peerId, addrs, bypassBackoff = true)
+        plain = transport.dialedBy:
+          await dialer.connect(peerId, addrs)
+        held = transport.dialedBy:
+          await dialer.connect(peerId, addrs)
+      check:
+        bypassed == addrs.toHashSet()
+        plain == addrs.toHashSet()
+        held.len == 0
+
+  asyncTest "A dial that records no address keeps the last outbound address":
+    let lastOutbound = Opt.some(ma("/ip4/8.8.8.8/tcp/4001"))
+    for recordAddress in [false, true]:
+      checkpoint "records the address: " & $recordAddress
+      let
+        src = makeStandardSwitch(TcpAutoAddress)
+        dst = makeStandardSwitch(TcpAutoAddress)
+      await allFutures(src.start(), dst.start())
+      defer:
+        await allFutures(src.stop(), dst.stop())
+      src.peerStore[LastSeenOutboundBook][dst.peerId] = lastOutbound
+
+      await src.dialer.connect(
+        dst.peerId,
+        dst.peerAddrs,
+        forceDial = false,
+        reuseConnection = false,
+        dir = Direction.Out,
+        bypassBackoff = false,
+        recordAddress = recordAddress,
+      )
+      check:
+        src.connManager.connCount(dst.peerId) == 1
+        (src.peerStore[LastSeenOutboundBook][dst.peerId] == lastOutbound) ==
+          not recordAddress
+        src.peerStore[AddressBook].entries(dst.peerId).anyIt(
+          it.confidence == AddressConfidence.High
+        ) == recordAddress
+
   asyncTest "A switch that opted into backoffs still dials a reachable peer":
     let
       src = makeStandardSwitchBuilder().withDialBackoff().build()

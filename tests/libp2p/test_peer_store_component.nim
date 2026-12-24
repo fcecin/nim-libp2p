@@ -45,6 +45,19 @@ suite "PeerStore Address TTL - Component":
         it.confidence == AddressConfidence.High
       )
 
+  asyncTest "coordinated dial records no address at High confidence":
+    let
+      listener = makeStandardSwitch()
+      dialer = makeStandardSwitch()
+    startAndDeferStop(@[listener, dialer])
+
+    await dialer.connect(listener.peerId, listener.peerAddrs, bypassBackoff = true)
+
+    let entries = dialer.peerStore[AddressBook].entries(listener.peerId)
+    check:
+      entries.len > 0
+      entries.allIt(it.confidence == AddressConfidence.Medium)
+
   asyncTest "kademlia discovery stores discovered addresses at Low confidence":
     # kads[0] is a hub that knows both others.
     # kads[1] and kads[2] are not directly connected, so kads[1] can only learn
