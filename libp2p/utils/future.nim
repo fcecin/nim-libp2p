@@ -82,7 +82,8 @@ proc warnNilCancelAndWait(firstNonNilProc = "", firstNonNilLoc = "") =
   else:
     warn "cancelAndWait called on nil future"
 
-template cancelAndWait*[T](futs: seq[T]): auto =
+proc cancelAndWait*[T](futs: seq[T]): Future[void].Raising([CancelledError]) =
+  ## Cancel every future, then wait until they all end.
   var cancelFuts = newSeqOfCap[Future[void].Raising([])](futs.len)
   for fut in futs:
     if fut.isNil:
