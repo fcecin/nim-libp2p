@@ -5,6 +5,7 @@
 ## address, and the complete address mapper chain. The wildcard
 ## resolver, the NAT port mapper, AutoNAT, AutoRelay and the explicit announce
 ## list all feed it.
+## The configured addresses also feed it, and they stay in the announce list.
 
 {.push raises: [].}
 
@@ -52,6 +53,7 @@ type
     Circuit
     Listen
     Announced
+    Configured ## The operator selected it, so it stays in the announce list.
 
   AddrState* {.pure.} = enum
     Unverified
@@ -62,6 +64,7 @@ type
     address*: MultiAddress
     sources*: set[AddrSource]
     state*: AddrState
+    fed: set[AddrSource] ## The `sources` that `add` gave. No mapper removes them.
 
   Verifier* = ref object of RootObj
     ## Tells the manager whether a remote peer reaches one candidate.
@@ -103,7 +106,7 @@ type
     candidates: OrderedTable[MultiAddress, AddrCandidate]
     mappers: seq[SourcedMapper]
     chainAddrs: Table[MultiAddress, set[AddrSource]]
-    configuredAddrs: seq[MultiAddress]
+    listenAddrs: seq[MultiAddress]
     actualAddrs: seq[MultiAddress]
     explicitAddrs: seq[MultiAddress]
     policy: PeerAddressPolicy
@@ -151,18 +154,18 @@ func shuttingDown*(self: AddressManager): bool =
   self.shuttingDown
 
 func listenAddrs*(self: AddressManager): seq[MultiAddress] =
-  self.configuredAddrs
+  self.listenAddrs
 
 func boundAddrs*(self: AddressManager): seq[MultiAddress] =
-  if self.hasBoundAddrs: self.actualAddrs else: self.configuredAddrs
+  if self.hasBoundAddrs: self.actualAddrs else: self.listenAddrs
 
 func announcedAddrs*(self: AddressManager): seq[MultiAddress] =
   self.explicitAddrs
 
 proc setListenAddrs*(self: AddressManager, addrs: seq[MultiAddress]) =
-  if self.configuredAddrs == addrs:
+  if self.listenAddrs == addrs:
     return
-  self.configuredAddrs = addrs
+  self.listenAddrs = addrs
   self.invalidate()
 
 proc setBoundAddrs*(self: AddressManager, addrs: seq[MultiAddress]) =
@@ -376,6 +379,17 @@ proc addSources(
   self.candidates.mgetOrPut(address, fresh).sources.incl(sources)
   isNew
 
+proc dropSources(
+    self: AddressManager, address: MultiAddress, sources: set[AddrSource]
+) =
+  ## Also removes a candidate that has no other source.
+  var candidate = self.candidates.getOrDefault(address)
+  candidate.sources.excl(sources)
+  if candidate.sources == {}:
+    self.candidates.del(address)
+  else:
+    self.candidates[address] = candidate
+
 proc add*(
     self: AddressManager, address: MultiAddress, source: AddrSource
 ): bool {.discardable.} =
@@ -383,6 +397,7 @@ proc add*(
   ## `address`, keeping the state a verifier assigned. True for a new candidate.
   let previous = self.candidates.getOrDefault(address).sources
   let isNew = self.addSources(address, {source})
+  self.candidates.mgetOrPut(address, AddrCandidate()).fed.incl(source)
   if isNew or previous != self.candidates.getOrDefault(address).sources:
     self.invalidateState()
   return isNew
@@ -407,6 +422,24 @@ proc remove*(self: AddressManager, address: MultiAddress): bool {.discardable.} 
 
 func candidates*(self: AddressManager): seq[AddrCandidate] =
   toSeq(self.candidates.values)
+
+proc removeFedSource(self: AddressManager, address: MultiAddress, source: AddrSource) =
+  ## Removes a source that `add` gave, unless a mapper also gives it.
+  self.candidates.mgetOrPut(address, AddrCandidate()).fed.excl(source)
+  if source notin self.chainAddrs.getOrDefault(address):
+    self.dropSources(address, {source})
+    self.invalidateState()
+
+proc setConfiguredAddrs*(self: AddressManager, addrs: seq[MultiAddress]) =
+  ## Announces `addrs` with the other addresses, also when they are `Unreachable`.
+  ## This replaces the `Configured` addresses of `add`, but not those of a mapper.
+  ## `addrs` can contain an address of the mapper chain, e.g. a public listen address.
+  ## `stop` removes the addresses, so set them again before the next `start`.
+  for candidate in self.candidates():
+    if AddrSource.Configured in candidate.fed and candidate.address notin addrs:
+      self.removeFedSource(candidate.address, AddrSource.Configured)
+  for address in addrs:
+    self.add(address, AddrSource.Configured)
 
 func confirmedAddrs*(self: AddressManager): seq[MultiAddress] =
   ## The addresses a verifier confirmed. Empty while no verifier runs.
@@ -451,6 +484,7 @@ func isChainProduced(self: AddressManager, address: MultiAddress): bool =
 
 proc addMapper*(self: AddressManager, mapper: AddressMapper, source: AddrSource) =
   ## Setters only invalidate resolution; the caller chooses when to resolve.
+  ## The manager gives `source` only to the addresses that `mapper` adds.
   if mapper.isNil():
     return
   self.mappers.add(SourcedMapper(mapper: mapper, source: source))
@@ -543,18 +577,13 @@ proc expandWildcards(
 
 proc withdraw(self: AddressManager, produced: Table[MultiAddress, set[AddrSource]]) =
   ## Drops every chain source which no longer produces its address, e.g. an
-  ## expired NAT mapping or a lost relay reservation. A candidate goes with its
-  ## last source, so one another producer still offers stays.
+  ## expired NAT mapping or a lost relay reservation.
+  ## A source that `add` gave stays.
   for address, sources in self.chainAddrs:
-    let gone = sources - produced.getOrDefault(address)
-    if gone == {}:
-      continue
-    var candidate = self.candidates.getOrDefault(address)
-    candidate.sources.excl(gone)
-    if candidate.sources == {}:
-      self.candidates.del(address)
-    else:
-      self.candidates[address] = candidate
+    let fed = self.candidates.getOrDefault(address).fed
+    let gone = sources - produced.getOrDefault(address) - fed
+    if gone != {}:
+      self.dropSources(address, gone)
 
 proc track(
     self: AddressManager,
@@ -613,6 +642,9 @@ func isRedundantRelay(
     return false
   ip.family in confirmed
 
+func isConfigured(self: AddressManager, address: MultiAddress): bool =
+  AddrSource.Configured in self.candidates.getOrDefault(address).sources
+
 iterator fedAddrs(self: AddressManager): MultiAddress =
   ## The candidates a feeder offers, which no mapper of the chain produces.
   for address in self.candidates.keys:
@@ -623,18 +655,18 @@ func announceSet(
     self: AddressManager, mappedAddrs: seq[MultiAddress]
 ): seq[MultiAddress] =
   ## Every confirmed or unverified candidate; unreachable and redundant ones stay out.
+  ## A configured one stays in, but after the others, because peers dial in this order.
   let confirmed = self.confirmedFamilies()
-  var res: seq[MultiAddress]
-  template addIfAnnounceable(address: MultiAddress) =
-    if address notin res and self.isAnnounceable(address) and
-        not self.isRedundantRelay(address, confirmed):
+  var res, redundant, withheld: seq[MultiAddress]
+  for address in deduplicate(mappedAddrs & toSeq(self.fedAddrs())):
+    if not self.isAnnounceable(address):
+      withheld.add(address)
+    elif self.isRedundantRelay(address, confirmed):
+      redundant.add(address)
+    else:
       res.add(address)
-
-  for address in mappedAddrs:
-    addIfAnnounceable(address)
-  for address in self.fedAddrs():
-    addIfAnnounceable(address)
-  res
+  # An unreachable address goes last, because it can use a full dial timeout.
+  res & (redundant & withheld).filterIt(self.isConfigured(it))
 
 proc notifyReachability(self: AddressManager) {.async: (raises: [CancelledError]).} =
   if not self.started or self.shuttingDown or self.deferReachability:

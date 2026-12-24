@@ -1654,6 +1654,367 @@ suite "AddressManager verify and announce":
       manager.candidates().allIt(it.address != guessed)
       manager.candidates().anyIt(it.address == observed)
 
+suite "AddressManager configured addresses":
+  var observerAddress: ObserverAddress
+  teardown:
+    checkTrackers()
+
+  test "the configured addresses invalidate only when they change":
+    let manager = makeManager()
+    let address = ma("/ip4/1.2.3.4/tcp/1")
+    let initialRevision = manager.revision
+
+    manager.setConfiguredAddrs(@[address])
+    check manager.revision == initialRevision + 1
+    manager.setConfiguredAddrs(@[address])
+    check manager.revision == initialRevision + 1
+
+    manager.setConfiguredAddrs(@[])
+    check manager.revision == initialRevision + 2
+    manager.setConfiguredAddrs(@[])
+    check manager.revision == initialRevision + 2
+
+  asyncTest "an unreachable configured address stays, after the others":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      configuredAddr = ma("/ip4/1.2.3.4/tcp/1")
+      upnpAddr = ma("/ip4/9.9.9.9/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(
+      constantMapper(@[configuredAddr, listenAddr]), AddrSource.Configured
+    )
+    manager.addMapper(addingMapper(@[upnpAddr]), AddrSource.Upnp)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[configuredAddr, listenAddr, upnpAddr]
+
+    check:
+      manager.update(upnpAddr, AddrState.Confirmed)
+      manager.update(configuredAddr, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, upnpAddr, configuredAddr]
+
+    check manager.update(configuredAddr, AddrState.Confirmed)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[configuredAddr, listenAddr, upnpAddr]
+
+  asyncTest "an unreachable private configured address keeps its place":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      configuredAddr = ma("/ip4/10.0.0.1/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(
+      constantMapper(@[configuredAddr, listenAddr]), AddrSource.Configured
+    )
+    await resolveAndPublish(manager, peerInfo)
+
+    check manager.update(configuredAddr, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[configuredAddr, listenAddr]
+
+  asyncTest "a configured relay route stays after a direct address is confirmed":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      directAddr = ma("/ip4/9.9.9.9/tcp/1")
+      configuredRoute = ma("/ip4/1.2.3.4/tcp/1/p2p-circuit")
+      otherRoute = ma("/ip4/5.6.7.8/tcp/1/p2p-circuit")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.setConfiguredAddrs(@[configuredRoute])
+    manager.addMapper(addingMapper(@[directAddr]), AddrSource.Upnp)
+    # AutoRelay puts its routes first, and one of them can be the configured route
+    manager.addMapper(
+      constantMapper(@[configuredRoute, otherRoute, listenAddr, directAddr]),
+      AddrSource.Circuit,
+    )
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs ==
+      @[configuredRoute, otherRoute, listenAddr, directAddr]
+
+    check manager.update(directAddr, AddrState.Confirmed)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, directAddr, configuredRoute]
+
+  asyncTest "a configured relay route stays before an unreachable configured address":
+    let
+      listenAddr = ma("/ip4/9.9.9.9/tcp/1")
+      configuredAddr = ma("/ip4/1.2.3.4/tcp/1")
+      configuredRoute = ma("/ip4/5.6.7.8/tcp/1/p2p-circuit")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.setConfiguredAddrs(@[configuredAddr, configuredRoute])
+    await resolveAndPublish(manager, peerInfo)
+
+    check:
+      manager.update(listenAddr, AddrState.Confirmed)
+      manager.update(configuredAddr, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, configuredRoute, configuredAddr]
+
+  asyncTest "configured addresses are announced with the AutoNAT and AutoRelay ones":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      guessedAddr = ma("/ip4/9.9.9.9/tcp/1")
+      relayRoute = ma("/ip4/5.6.7.8/tcp/1/p2p-circuit")
+      configuredAddr = ma("/dns4/node.example/tcp/1")
+      manager = makeManager(verifier = makeStubVerifier())
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(
+      constantMapper(@[configuredAddr, listenAddr]), AddrSource.Configured
+    )
+    manager.addMapper(addingMapper(@[guessedAddr]), AddrSource.Autonat)
+    manager.addMapper(addingMapper(@[relayRoute]), AddrSource.Circuit)
+    await resolveAndPublish(manager, peerInfo)
+
+    # the guess waits for the verifier, but the configured address does not
+    check peerInfo.current.addrs == @[configuredAddr, listenAddr, relayRoute]
+
+    check manager.update(guessedAddr, AddrState.Confirmed)
+    await resolveAndPublish(manager, peerInfo)
+
+    # the confirmed IPv4 address replaces the relay
+    check peerInfo.current.addrs == @[configuredAddr, listenAddr, guessedAddr]
+
+  asyncTest "an explicit announce list replaces the configured addresses":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      configuredAddr = ma("/ip4/1.2.3.4/tcp/1")
+      announcedAddr = ma("/ip4/9.9.9.9/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr], @[announcedAddr])
+
+    startAndDeferStop(manager)
+    manager.setConfiguredAddrs(@[configuredAddr])
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[announcedAddr]
+
+    manager.setAnnouncedAddrs(@[])
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, configuredAddr]
+
+  asyncTest "the address policy applies to the configured addresses":
+    let
+      publicAddr = ma("/ip4/1.2.3.4/tcp/1")
+      privateAddr = ma("/ip4/10.0.0.1/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, addressPolicy = publicRoutableAddressPolicy)
+
+    startAndDeferStop(manager)
+    manager.setConfiguredAddrs(@[privateAddr, publicAddr])
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[publicAddr]
+
+  asyncTest "a refuted identify guess stays when it is also configured":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      configuredAddr = ma("/ip4/8.8.8.8/tcp/9")
+      verifier = makeStubVerifier(@[verdict(configuredAddr, AddrState.Unreachable)])
+      manager = makeManager(minCount = 1, verifier = verifier)
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+      refuted = newAsyncEvent()
+
+    manager.deriveIdentifyCandidates = true
+    manager.onReachabilityChange = proc(
+        reachability: NetworkReachability
+    ) {.async: (raises: [CancelledError]).} =
+      refuted.fire()
+
+    startAndDeferStop(manager)
+    manager.setConfiguredAddrs(@[configuredAddr])
+    check manager.addObservation(
+      PeerId.random(), configuredAddr, observerAddress.observerAddr()
+    )
+    manager.triggerVerification()
+    await refuted.wait()
+
+    check manager.candidates().anyIt(
+      it.address == configuredAddr and it.state == AddrState.Unreachable and
+        it.sources == {AddrSource.Identify, AddrSource.Configured}
+    )
+
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, configuredAddr]
+
+  asyncTest "a configured listen address stays when it is unreachable":
+    let
+      publicAddr = ma("/ip4/1.2.3.4/tcp/1")
+      privateAddr = ma("/ip4/192.168.0.2/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[publicAddr, privateAddr])
+
+    startAndDeferStop(manager)
+    manager.setConfiguredAddrs(@[publicAddr])
+    await resolveAndPublish(manager, peerInfo)
+
+    check manager.update(publicAddr, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[privateAddr, publicAddr]
+
+    manager.setConfiguredAddrs(@[])
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[privateAddr]
+
+  asyncTest "a new configured list keeps the state of an address that stays":
+    let
+      first = ma("/ip4/1.2.3.4/tcp/1")
+      second = ma("/ip4/1.2.3.4/tcp/2")
+      third = ma("/ip4/1.2.3.4/tcp/3")
+      manager = makeManager()
+
+    startAndDeferStop(manager)
+    manager.add(first, AddrSource.Configured)
+    manager.setConfiguredAddrs(@[second, third])
+
+    check manager.candidates().mapIt(it.address) == @[second, third]
+
+    check manager.update(second, AddrState.Confirmed)
+    manager.setConfiguredAddrs(@[second])
+
+    check:
+      manager.candidates().mapIt(it.address) == @[second]
+      manager.confirmedAddrs() == @[second]
+
+  asyncTest "an address from a mapper and the setter stays until both remove it":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      configuredAddr = ma("/ip4/1.2.3.4/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+      mapper = addingMapper(@[configuredAddr])
+
+    startAndDeferStop(manager)
+    manager.setConfiguredAddrs(@[configuredAddr])
+    manager.addMapper(mapper, AddrSource.Configured)
+    await resolveAndPublish(manager, peerInfo)
+
+    manager.removeMapper(mapper)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, configuredAddr]
+
+    manager.addMapper(mapper, AddrSource.Configured)
+    await resolveAndPublish(manager, peerInfo)
+    check manager.update(configuredAddr, AddrState.Confirmed)
+    manager.setConfiguredAddrs(@[])
+
+    check manager.confirmedAddrs() == @[configuredAddr]
+
+    manager.removeMapper(mapper)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr]
+
+  asyncTest "a mapper can set the configured addresses":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      configuredAddr = ma("/ip4/1.2.3.4/tcp/1")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+    let settingMapper: AddressMapper = proc(
+        listenAddrs: seq[MultiAddress]
+    ): Future[seq[MultiAddress]] {.async: (raises: [CancelledError]).} =
+      manager.setConfiguredAddrs(@[configuredAddr])
+      listenAddrs
+
+    startAndDeferStop(manager)
+    manager.addMapper(settingMapper, AddrSource.Listen)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, configuredAddr]
+
+    let revision = manager.revision
+    await resolveAndPublish(manager, peerInfo)
+
+    # a new revision in each pass would make the switch refresh with no end
+    check manager.revision == revision
+
+  asyncTest "a removed configured address is not announced":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      mappedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      setAddr = ma("/ip4/1.2.3.4/tcp/2")
+      addedAddr = ma("/ip4/1.2.3.4/tcp/3")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+      mapper = addingMapper(@[mappedAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(mapper, AddrSource.Configured)
+    manager.setConfiguredAddrs(@[setAddr])
+    manager.add(addedAddr, AddrSource.Configured)
+    await resolveAndPublish(manager, peerInfo)
+    for address in [mappedAddr, setAddr, addedAddr]:
+      check manager.update(address, AddrState.Unreachable)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, mappedAddr, setAddr, addedAddr]
+
+    manager.removeMapper(mapper)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, setAddr, addedAddr]
+
+    check manager.remove(addedAddr)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, setAddr]
+
+    manager.setConfiguredAddrs(@[])
+    await resolveAndPublish(manager, peerInfo)
+
+    check:
+      peerInfo.current.addrs == @[listenAddr]
+      manager.candidates().mapIt(it.address) == @[listenAddr]
+
+  asyncTest "stopping the manager removes the configured addresses":
+    let
+      listenAddr = ma("/ip4/192.168.0.2/tcp/1")
+      mappedAddr = ma("/ip4/1.2.3.4/tcp/1")
+      setAddr = ma("/ip4/1.2.3.4/tcp/2")
+      addedAddr = ma("/ip4/1.2.3.4/tcp/3")
+      manager = makeManager()
+      peerInfo = makeLocalPeerInfo(manager, @[listenAddr])
+
+    startAndDeferStop(manager)
+    manager.addMapper(addingMapper(@[mappedAddr]), AddrSource.Configured)
+    manager.setConfiguredAddrs(@[setAddr])
+    manager.add(addedAddr, AddrSource.Configured)
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr, mappedAddr, setAddr, addedAddr]
+
+    manager.stop()
+    check manager.candidates().len == 0
+
+    manager.start()
+    await resolveAndPublish(manager, peerInfo)
+
+    check peerInfo.current.addrs == @[listenAddr]
+
 suite "Switch-owned AddressManager":
   var observerAddress: ObserverAddress
   privateAccess(AddressManager)
@@ -1810,3 +2171,25 @@ suite "Switch-owned AddressManager":
     check:
       switch.addressManager.mostObservedProtosAndPorts().len == 0
       switch.addressManager.externalAddrFor(listenAddr) == listenAddr
+
+  asyncTest "the switch announces the configured addresses until it stops":
+    let
+      switch = makeStandardSwitch(ma("/memorytransport/*"))
+      first = ma("/ip4/1.2.3.4/tcp/1")
+      second = ma("/ip4/1.2.3.4/tcp/2")
+
+    switch.addressManager.setConfiguredAddrs(@[first, second])
+    await switch.start()
+    defer:
+      await switch.stop()
+
+    check switch.peerAddrs == switch.addressManager.boundAddrs & @[first, second]
+
+    check switch.addressManager.update(first, AddrState.Unreachable)
+    await switch.refreshAddresses()
+    check switch.peerAddrs == switch.addressManager.boundAddrs & @[second, first]
+
+    await switch.stop()
+    await switch.start()
+
+    check switch.peerAddrs == switch.addressManager.boundAddrs
