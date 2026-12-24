@@ -13,10 +13,15 @@ import
     protocols/connectivity/relay/utils,
     protocols/connectivity/relay/client,
     protocols/connectivity/relay/rconn,
+    protocols/connectivity/relay/relay_metrics,
     signed_envelope,
     peerid,
   ]
-import ../../tools/[unittest, crypto, switch_builder, multiaddress, bufferstream]
+import
+  ../../tools/[
+    unittest, crypto, switch_builder, multiaddress, bufferstream, lifecycle,
+    metrics_utils,
+  ]
 
 proc createSwitch(r: Relay = nil, useYamux: bool = false): Switch =
   var builder = makeStandardSwitchBuilder(TcpWildcardAddress).withCircuitRelay(r)
@@ -215,6 +220,49 @@ suite "Circuit Relay V2":
           EnvelopeError.init(EnvelopeFieldMissing, "reservingPeerId")
         SignedVoucher.decode(missingExpiration).error ==
           EnvelopeError.init(EnvelopeFieldMissing, "expiration")
+
+  suite "Reservation gauge":
+    asyncTeardown:
+      checkTrackers()
+
+    asyncTest "RelayClient without hop keeps the value of a co-located Relay":
+      let
+        # With a short heartbeat, this relay can correct the gauge before the checks.
+        relay = Relay.new(heartbeatSleepTime = 3600)
+        client = RelayClient.new(canHop = false, heartbeatSleepTime = 1)
+        rel = createSwitch(client)
+        holderClient = RelayClient.new()
+        holder = createSwitch(holderClient)
+      relay.setup(rel)
+      rel.mount(relay)
+      startAndDeferStop(@[rel, holder])
+
+      discard await holderClient.reserve(rel.peerId, rel.peerAddrs)
+      check:
+        client.started
+        metricValue(libp2p_relay_reservations_active) == 1
+
+      # No event shows that the client does not write, so wait for its next heartbeat.
+      await sleepAsync(client.heartbeatSleepTime.seconds + 500.millis) #nolint
+      check metricValue(libp2p_relay_reservations_active) == 1
+
+      await client.stop()
+      check:
+        not client.started
+        metricValue(libp2p_relay_reservations_active) == 1
+
+    asyncTest "RelayClient with hop sets the number of its active reservations":
+      privateAccess(Relay)
+      let client = RelayClient.new(canHop = true)
+      client.rsvp[PeerId.random()] = now().utc - initDuration(seconds = 1)
+      client.rsvp[PeerId.random()] = now().utc + initDuration(hours = 1)
+
+      await client.start()
+      checkUntilTimeout:
+        metricValue(libp2p_relay_reservations_active) == 1
+
+      await client.stop()
+      check metricValue(libp2p_relay_reservations_active) == 0
 
   suite "Reservation":
     asyncTeardown:
