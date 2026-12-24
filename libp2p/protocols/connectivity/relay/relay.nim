@@ -30,7 +30,7 @@ import
 # * Better reservation management ie find a way to re-reserve when the end is nigh
 
 import std/times
-export chronicles
+export chronicles, rconn.isRelayed
 
 const
   RelayMsgSize* = 4096
@@ -99,14 +99,6 @@ proc createReserveResponse(
       status: Opt.some(Ok),
     )
   return ok(msg)
-
-proc isRelayed*(stream: Stream): bool =
-  var wrappedConn = stream
-  while not isNil(wrappedConn):
-    if wrappedConn of RelayConnection:
-      return true
-    wrappedConn = wrappedConn.getWrapped()
-  return false
 
 func hasReservation*(r: Relay, peerId: PeerId): bool =
   ## Returns `true` if `peerId` has a v2 reservation on this relay.

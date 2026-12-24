@@ -147,7 +147,9 @@ proc timeoutMonitor(s: Connection) {.async: (raises: []).} =
       return
 
 method getWrapped*(s: Connection): Connection {.base, gcsafe.} =
-  raiseAssert("[Connection.getWrapped] abstract method not implemented!")
+  ## Returns the connection that `s` wraps, or nil if it wraps no connection.
+  ## Each type that wraps a connection must override this method.
+  nil
 
 proc getUnderlying*(s: Connection): Connection =
   ## Returns the innermost connection, stopping at a nil or self wrapper.
