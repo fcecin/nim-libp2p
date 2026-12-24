@@ -3,12 +3,15 @@
 
 {.used.}
 
+import std/os
 import chronos
 import
   ../../../libp2p/[
     transports/transport,
     transports/tcptransport,
     upgrademngrs/upgrade,
+    multiaddress,
+    multicodec,
     muxers/muxer,
     muxers/mplex/mplex,
     muxers/yamux/yamux,
@@ -34,6 +37,17 @@ proc yamuxStreamProvider(conn: RawConn, handle: bool = true): Muxer =
   if handle:
     asyncSpawn muxer.handle()
   muxer
+
+proc startTcp(
+    reachability: NetworkReachability = NetworkReachability.Unknown
+): Future[TcpTransport] {.async.} =
+  let transport = TcpTransport.new(upgrade = Upgrade())
+  await transport.start(@[TcpAutoAddressIP4])
+  transport.networkReachability = reachability
+  transport
+
+proc tcpPort(address: MultiAddress): MultiAddress =
+  address[multiCodec("tcp")].get()
 
 const
   addressIP4 = "/ip4/127.0.0.1/tcp/0"
@@ -63,6 +77,77 @@ suite "TCP transport":
   upgradeCancellationTransportTest(tcpTransProvider, addressIP4)
   # tcp specific tests
   tcpTests()
+
+suite "TCP transport: NotReachable dial":
+  teardown:
+    checkTrackers()
+
+  asyncTest "a second dial to the same peer uses an ephemeral port":
+    let server = await startTcp()
+    let client = await startTcp(NotReachable)
+    defer:
+      await allFutures(client.stop(), server.stop())
+
+    let conn1 = await client.dial(server.addrs[0])
+    let accepted1 = await server.accept()
+    check accepted1.observedAddr.get().tcpPort == client.addrs[0].tcpPort
+
+    let conn2 = await client.dial(server.addrs[0])
+    let accepted2 = await server.accept()
+    check:
+      not conn1.closed
+      accepted2.observedAddr.get().tcpPort != client.addrs[0].tcpPort
+      accepted2.observedAddr == conn2.localAddr
+
+  asyncTest "a dial uses an ephemeral port when the listen address cannot be bound":
+    when defined(windows):
+      # On Windows, `ReusePort` lets a socket use the port of a different socket.
+      skip()
+    else:
+      let server = await startTcp()
+      let client = await startTcp(NotReachable)
+      # This socket does not share its port.
+      let holder = createStreamServer(initTAddress("127.0.0.1:0"))
+      defer:
+        await allFutures(client.stop(), server.stop(), holder.closeWait())
+
+      # No network interface has the second address.
+      for address in [ma(holder.localAddress()), ma("/ip4/192.0.2.1/tcp/4001")]:
+        client.addrs = @[address]
+        discard await client.dial(server.addrs[0])
+        let accepted = await server.accept()
+        check accepted.observedAddr.get().tcpPort != address.tcpPort
+
+  asyncTest "a dial that the peer refuses is not tried again":
+    when defined(windows):
+      # Windows tries a refused connection again before it reports the failure.
+      skip()
+    else:
+      let server = await startTcp()
+      let serverAddress = server.addrs[0]
+      await server.stop()
+      let client = await startTcp(NotReachable)
+      let dialFut = client.dial(serverAddress)
+
+      # The OS refuses the connection while the event loop is stopped.
+      # Then the server starts, and only a second connection can be successful.
+      sleep(50)
+      await server.start(@[serverAddress])
+      defer:
+        await allFutures(client.stop(), server.stop())
+
+      expectMsgContains TcpTransportError, "refused":
+        discard await dialFut
+
+  asyncTest "a cancelled dial is not tried again":
+    let server = await startTcp()
+    let client = await startTcp(NotReachable)
+    defer:
+      await allFutures(client.stop(), server.stop())
+
+    let dialFut = client.dial(server.addrs[0])
+    await dialFut.cancelAndWait()
+    check dialFut.cancelled()
 
 suite "TCP transport: ipv4":
   teardown:
