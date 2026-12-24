@@ -99,7 +99,7 @@ suite "Circuit Relay":
 
     maddr = TcpWildcardAddress
     clSrc = RelayClient.new()
-    clDst = RelayClient.new()
+    clDst = RelayClient.new(circuitRelayV1 = true)
     r = Relay.new(circuitRelayV1 = true)
     src = makeStandardSwitchBuilder(TcpAutoAddress).withCircuitRelay(clSrc).build()
     dst = makeStandardSwitchBuilder(TcpAutoAddress).withCircuitRelay(clDst).build()
@@ -277,23 +277,19 @@ suite "Circuit Relay":
     rcv.checkMsg(Opt.some(RelayType.Status), Opt.some(HopCantDialDst))
     await allFutures(dst2.stop())
 
-  asyncTest "RelayClient serves v1 Hop only when v1 is enabled":
+  asyncTest "RelayClient serves v1 Hop only when it can hop":
     type HopCase = object
       canHop: bool
-      circuitRelayV1: bool
       status: StatusV1
 
     let cases = [
-      HopCase(canHop: true, circuitRelayV1: false, status: HopCantSpeakRelay),
-      HopCase(canHop: false, circuitRelayV1: true, status: HopCantSpeakRelay),
-      HopCase(canHop: true, circuitRelayV1: true, status: StatusV1.Success),
+      HopCase(canHop: false, status: HopCantSpeakRelay),
+      HopCase(canHop: true, status: StatusV1.Success),
     ]
     for c in cases:
-      checkpoint "canHop = " & $c.canHop & ", circuitRelayV1 = " & $c.circuitRelayV1
+      checkpoint "canHop = " & $c.canHop
       let hop = makeStandardSwitchBuilder(TcpAutoAddress)
-        .withCircuitRelay(
-          RelayClient.new(canHop = c.canHop, circuitRelayV1 = c.circuitRelayV1)
-        )
+        .withCircuitRelay(RelayClient.new(canHop = c.canHop, circuitRelayV1 = true))
         .build()
       await hop.start()
       defer:
@@ -313,6 +309,54 @@ suite "Circuit Relay":
         rcv = Opt.some(RelayMessage.decode(await stream.readLp(1024)).get())
         rcv.checkMsg(RelayType.Status, c.status)
         await stream.close()
+
+  asyncTest "RelayClient serves no v1 stream when v1 is disabled":
+    checkpoint "disabled in the constructor"
+    expect DialFailedError:
+      stream = await dst.dial(src, RelayV1Codec)
+
+    checkpoint "disabled after the mount"
+    clDst.isCircuitRelayV1 = false
+    stream = await src.dial(dst, RelayV1Codec)
+    await stream.writeLp(createMsg(RelayType.CanHop))
+    expect LPStreamError:
+      discard await stream.readLp(1024)
+    await stream.close()
+
+  asyncTest "allowStop selects the relays that can deliver a v1 connection":
+    var accepted = 0
+    clDst.onNewConnection = proc(
+        conn: RawConn, duration: uint32, data: uint64
+    ) {.async: (raises: [CancelledError]).} =
+      accepted.inc()
+
+    # `allowStop` gets the peer ID of the relay, not that of the source.
+    var allowedPeer = src.peerId
+    clDst.allowStop = proc(peerId: PeerId): bool =
+      peerId == allowedPeer
+    msg = createMsg(
+      msgType = RelayType.Stop,
+      src = RelayPeer(peerId: src.peerId, addrs: src.peerAddrs),
+      dst = RelayPeer(peerId: dst.peerId, addrs: dst.peerAddrs),
+    )
+
+    stream = await srelay.dial(dst, RelayV1Codec)
+    await stream.writeLp(msg)
+    rcv = Opt.some(RelayMessage.decode(await stream.readLp(1024)).get())
+    rcv.checkMsg(RelayType.Status, StopRelayRefused)
+    expect LPStreamError:
+      discard await stream.readLp(1024)
+    check accepted == 0
+    await stream.close()
+
+    allowedPeer = srelay.peerId
+    stream = await srelay.dial(dst, RelayV1Codec)
+    await stream.writeLp(msg)
+    rcv = Opt.some(RelayMessage.decode(await stream.readLp(1024)).get())
+    rcv.checkMsg(RelayType.Status, StatusV1.Success)
+    checkUntilTimeout:
+      accepted == 1
+    await stream.close()
 
   asyncTest "Dial Peer":
     let maStr = $srelay.peerAddrs[0] & "/p2p/" & $srelay.peerId & "/p2p-circuit"

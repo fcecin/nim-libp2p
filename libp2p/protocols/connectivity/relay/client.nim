@@ -44,7 +44,6 @@ const
   RelayInvalidStopResponseCause = "invalid stop response"
   RelayExchangeStopCause = "error exchanging stop messages"
   RelayReadStopMessageCause = "error reading stop message"
-  RelayWriteHopStatusCause = "error writing hop status"
   RelayReadMessageCause = "error reading relay message"
   RelayUnexpectedProtocolCause = "unexpected protocol"
 
@@ -57,8 +56,12 @@ type
   RelayClientAddConn* = proc(
     conn: RawConn, duration: uint32, data: uint64
   ): Future[void] {.gcsafe, async: (raises: [CancelledError]).}
+  RelayStopAllowed* = proc(peerId: PeerId): bool {.gcsafe, raises: [].}
+    ## Returns true when the client accepts a STOP request from the relay `peerId`.
+    ## The client calls it one time for each request.
   RelayClient* = ref object of Relay
     onNewConnection*: RelayClientAddConn
+    allowStop*: RelayStopAllowed ## `nil` accepts all relays.
     canHop: bool
 
   Rsvp* = object
@@ -80,6 +83,9 @@ proc sendStopError(
     raise e
   except LPStreamError as e:
     trace "failed to send stop status", err = e.msg
+
+proc isStopAllowed(cl: RelayClient, relayPeerId: PeerId): bool =
+  cl.allowStop.isNil() or cl.allowStop(relayPeerId)
 
 proc handleRelayedConnect(
     cl: RelayClient, stream: Stream, msg: StopMessage
@@ -340,16 +346,20 @@ proc dialPeerV2*(
 proc handleStopStreamV2(
     cl: RelayClient, stream: Stream
 ): Future[LPResult[void]] {.async: (raises: [CancelledError]).} =
+  # Reject before the client reads the request, so it parses no data from this relay.
+  if not cl.isStopAllowed(stream.peerId):
+    trace "STOP request rejected, relay not allowed", relayPeerId = stream.peerId
+    await sendStopError(stream, StatusV2.PermissionDenied)
+    await stream.close()
+    return ok()
+
   let decoded =
     try:
       StopMessage.decode(await stream.readLp(RelayClientMsgSize))
     except LPStreamError as e:
       return err(e, RelayReadStopMessageCause)
   let msg = decoded.valueOr:
-    try:
-      await sendHopStatus(stream, MalformedMessage)
-    except LPStreamError as e:
-      return err(e, RelayWriteHopStatusCause)
+    await sendStopError(stream, MalformedMessage)
     return ok()
   trace "client circuit relay v2 handle stream", msg
 
@@ -363,6 +373,12 @@ proc handleStopStreamV2(
 proc handleStop(
     cl: RelayClient, stream: Stream, msg: RelayMessage
 ) {.async: (raises: [CancelledError]).} =
+  if not cl.isStopAllowed(stream.peerId):
+    trace "STOP request rejected, relay not allowed", relayPeerId = stream.peerId
+    await sendStatus(stream, StatusV1.StopRelayRefused)
+    await stream.close()
+    return
+
   let src = msg.srcPeer.valueOr:
     await sendStatus(stream, StatusV1.StopSrcMultiaddrInvalid)
     return
@@ -407,17 +423,16 @@ proc handleStreamV1(
     await sendStatus(stream, StatusV1.MalformedMessage)
     return ok()
 
-  let servesHop = cl.canHop and cl.isCircuitRelayV1
   case typ
   of RelayType.Hop:
-    if servesHop:
+    if cl.canHop:
       await cl.handleHop(stream, msg)
     else:
       await sendStatus(stream, StatusV1.HopCantSpeakRelay)
   of RelayType.Stop:
     await cl.handleStop(stream, msg)
   of RelayType.CanHop:
-    if servesHop:
+    if cl.canHop:
       await sendStatus(stream, StatusV1.Success)
     else:
       await sendStatus(stream, StatusV1.HopCantSpeakRelay)
@@ -438,8 +453,10 @@ proc new*(
     msgSize: int = RelayClientMsgSize,
     circuitRelayV1: bool = false,
     hopReadTimeout: chronos.Duration = DefaultHopReadTimeout,
+    allowStop: RelayStopAllowed = nil,
 ): T =
   let cl = T(
+    allowStop: allowStop,
     canHop: canHop,
     reservationTTL: clampReservationTTL(reservationTTL),
     limit: Limit(duration: limitDuration, data: limitData),
@@ -453,7 +470,7 @@ proc new*(
   proc dispatch(
       stream: Stream, proto: ProtoCodec
   ): Future[LPResult[void]] {.async: (raises: [CancelledError]).} =
-    if proto == RelayV1Codec:
+    if proto == RelayV1Codec and cl.isCircuitRelayV1:
       await cl.handleStreamV1(stream)
     elif proto == RelayV2StopCodec:
       await cl.handleStopStreamV2(stream)
@@ -476,9 +493,24 @@ proc new*(
       trace "error in client handler", err = error, stream
 
   cl.handler = handleStream
-  cl.codecs =
-    if cl.canHop:
-      @[RelayV1Codec, RelayV2HopCodec, RelayV2StopCodec]
-    else:
-      @[RelayV1Codec, RelayV2StopCodec]
+  # `Switch.mount` advertises only the first codec, and peers use the codec that they
+  # know. Keep v1 first, because a v2 hop rejects a peer that comes through a relay.
+  if cl.isCircuitRelayV1:
+    cl.codecs.add(RelayV1Codec)
+  if cl.canHop:
+    cl.codecs.add(RelayV2HopCodec)
+  cl.codecs.add(RelayV2StopCodec)
   cl
+
+method start*(cl: RelayClient) {.async: (raises: [CancelledError]).} =
+  if cl.canHop:
+    await procCall Relay(cl).start()
+  else:
+    # `Relay.start` sets a process-wide gauge to its number of reservations, here 0.
+    await procCall LPProtocol(cl).start()
+
+method stop*(cl: RelayClient) {.async: (raises: []).} =
+  if cl.canHop:
+    await procCall Relay(cl).stop()
+  else:
+    await procCall LPProtocol(cl).stop()
