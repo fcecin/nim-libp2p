@@ -30,6 +30,8 @@ type
     positiveQuorum: int
     groupByIp: bool
     parallelQueries: bool
+    skipPinholePeers: bool
+    skipLanPeers: bool
 
   AutonatV2Service* = ref object of Service
     reachabilityObservers*: ReachabilityObservers
@@ -54,10 +56,13 @@ proc new*(
     positiveQuorum: Positive = DefaultPositiveQuorum,
     groupByIp = true,
     parallelQueries = true,
+    skipPinholePeers: bool = true,
+    skipLanPeers: bool = true,
 ): T =
   ## `positiveQuorum` distinct positive replies are required to confirm an address,
   ## and `negativeQuorum` distinct negative replies to mark it unreachable.
-  ## `AutonatV2Verifier.new` describes `groupByIp` and `parallelQueries`.
+  ## `AutonatV2Verifier.new` describes `groupByIp`, `parallelQueries`,
+  ## `skipPinholePeers`, and `skipLanPeers`.
   T(
     scheduleInterval: scheduleInterval,
     enableAddressMapper: enableAddressMapper,
@@ -66,6 +71,8 @@ proc new*(
     positiveQuorum: positiveQuorum,
     groupByIp: groupByIp,
     parallelQueries: parallelQueries,
+    skipPinholePeers: skipPinholePeers,
+    skipLanPeers: skipLanPeers,
   )
 
 proc new*(
@@ -104,6 +111,8 @@ proc configure(self: AutonatV2Service, switch: Switch) =
     positiveQuorum = self.config.positiveQuorum,
     groupByIp = self.config.groupByIp,
     parallelQueries = self.config.parallelQueries,
+    skipPinholePeers = self.config.skipPinholePeers,
+    skipLanPeers = self.config.skipLanPeers,
   )
 
   self.addressMapper = proc(

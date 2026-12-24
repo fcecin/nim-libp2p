@@ -246,6 +246,32 @@ suite "AutonatV2":
         addrs: Opt.some(src.peerAddrs[0]),
       )
 
+  asyncTest "each QUIC dial back uses a new port of the server":
+    let (src, dst, client) = await setupAutonat(
+      srcAddrs = @[QuicAutoAddress],
+      dstAddrs = @[QuicAutoAddress],
+      config = AutonatV2Config.new(allowPrivateAddresses = true),
+    )
+    defer:
+      await allFutures(src.stop(), dst.stop())
+
+    # `src` dialed the listen port of `dst`. A NAT of `src` lets that port in.
+    var dialBackSources = dst.peerAddrs
+    let handleDialBack = client.handler
+    client.handler = proc(
+        stream: Stream, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
+      check stream.observedAddr.get() notin dialBackSources
+      dialBackSources.add(stream.observedAddr.get())
+      await handleDialBack(stream, proto)
+
+    for _ in 0 ..< 2:
+      let response = await client.sendDialRequest(dst.peerId, src.peerAddrs)
+      check response.reachability == Reachable
+    check dialBackSources.len == dst.peerAddrs.len + 2
+    checkUntilTimeout:
+      src.connManager.connCount(dst.peerId) == 1
+
   for transport in ["mplex", "yamux", "quic"]:
     for scenario in [
       "existing outbound", "existing inbound", "fresh outbound", "fresh identity"

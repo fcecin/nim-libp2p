@@ -39,6 +39,8 @@ type
     positiveQuorum: Positive
     groupByIp: bool
     parallelQueries: bool
+    skipPinholePeers: bool
+    skipLanPeers: bool
 
   Voter = object
     peerId: PeerId
@@ -59,10 +61,15 @@ proc new*(
     positiveQuorum: Positive = DefaultPositiveQuorum,
     groupByIp = true,
     parallelQueries = true,
+    skipPinholePeers: bool = true,
+    skipLanPeers: bool = true,
 ): T =
   ## The switch must mount `client`, which receives the dial back. With `groupByIp`,
   ## the peers of one public IPv4 address or IPv6 /56 share one vote. Without
   ## `parallelQueries`, a peer gets its request after the previous one replied.
+  ## `skipPinholePeers` does not ask a peer that can dial back through an open connection.
+  ## `skipLanPeers` does not ask a peer that this node dialed at an address without a
+  ## public IP.
   client.setup(switch)
   T(
     switch: switch,
@@ -71,18 +78,40 @@ proc new*(
     positiveQuorum: positiveQuorum,
     groupByIp: groupByIp,
     parallelQueries: parallelQueries,
+    skipPinholePeers: skipPinholePeers,
+    skipLanPeers: skipLanPeers,
   )
 
 func maxVoters(self: AutonatV2Verifier): int =
   ## The larger quorum, and one spare voter for an inconclusive reply.
   max(self.negativeQuorum, self.positiveQuorum) + 1
 
-proc eligiblePeers(self: AutonatV2Verifier): seq[PeerId] =
-  ## A peer which dialed us proves nothing. It has a path to us already.
-  self.switch.connectedPeers(Direction.Out).filterIt(
-    AutonatV2DialRequestCodec in self.switch.peerStore[ProtoBook][it] and
-      not self.switch.hasIncomingConn(it)
-  )
+proc canVerify(self: AutonatV2Verifier, peerId: PeerId, testAddr: MultiAddress): bool =
+  ## The dial back must take the same path as a dial from an unknown peer.
+  if AutonatV2DialRequestCodec notin self.switch.peerStore[ProtoBook][peerId]:
+    return false
+
+  # A peer which dialed us proves nothing. It has a path to us already.
+  if self.switch.hasIncomingConn(peerId):
+    return false
+
+  # A relayed connection cannot prove direct internet reachability.
+  if self.switch.hasRelayedConn(peerId):
+    trace "Peer is connected over a circuit relay", peerId, testAddr
+    return false
+
+  if self.skipPinholePeers and self.switch.hasPinhole(peerId, testAddr):
+    trace "Peer can dial back through an open connection", peerId, testAddr
+    return false
+
+  if self.skipLanPeers and self.switch.isInLocalNetwork(peerId):
+    trace "Peer is in the local network", peerId, testAddr
+    return false
+
+  true
+
+proc eligiblePeers(self: AutonatV2Verifier, testAddr: MultiAddress): seq[PeerId] =
+  self.switch.connectedPeers(Direction.Out).filterIt(self.canVerify(it, testAddr))
 
 proc voteGroup(self: AutonatV2Verifier, peerId: PeerId): string =
   ## The public network at which we dialed the peer. A peer without a public IP is
@@ -99,7 +128,7 @@ proc selectVoters(self: AutonatV2Verifier, ballot: Ballot): seq[Voter] =
   ## One random peer for each group without a vote, in random order. A host does
   ## not get more votes, or a better chance of one, from many peer IDs.
   var groups: Table[string, seq[PeerId]]
-  for peerId in self.eligiblePeers():
+  for peerId in self.eligiblePeers(ballot.address):
     let group = self.voteGroup(peerId)
     if not ballot.asked.anyIt(it.peerId == peerId or it.group == group):
       groups.mgetOrPut(group, @[]).add(peerId)

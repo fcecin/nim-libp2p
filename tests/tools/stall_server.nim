@@ -48,3 +48,32 @@ proc stop*(stall: StallServer) {.async: (raises: []).} =
     raiseAssert "stall server stop failed"
   await stall.server.closeWait()
   await noCancel allFutures(stall.accepted.mapIt(it.closeWait()))
+
+type QuicStallServer* = ref object
+  ## A QUIC remote that never answers: the dialer blocks in the handshake.
+  socket: DatagramTransport
+  contacted: AsyncEvent
+  dialers*: seq[TransportAddress] ## the source address of each packet
+  address*: MultiAddress
+
+proc startQuicStallServer*(): QuicStallServer =
+  let stall = QuicStallServer(contacted: newAsyncEvent())
+
+  proc recordAndStall(
+      socket: DatagramTransport, dialer: TransportAddress
+  ) {.async: (raises: []).} =
+    stall.dialers.add(dialer)
+    stall.contacted.fire()
+
+  stall.socket =
+    newDatagramTransport(recordAndStall, local = initTAddress("127.0.0.1:0"))
+  let port = stall.socket.localAddress().port
+  stall.address = MultiAddress.init("/ip4/127.0.0.1/udp/" & $port & "/quic-v1").tryGet()
+  stall
+
+proc waitContacted*(stall: QuicStallServer) {.async: (raises: [CancelledError]).} =
+  ## Wait for the first packet of a dial.
+  await stall.contacted.wait()
+
+proc stop*(stall: QuicStallServer) {.async: (raises: []).} =
+  await stall.socket.closeWait()

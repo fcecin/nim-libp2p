@@ -3,7 +3,7 @@
 
 {.used.}
 
-import std/[importutils, sets]
+import std/[importutils, sequtils, sets]
 import chronos
 import
   ../../../libp2p/[
@@ -16,9 +16,12 @@ import
     vbuffer,
     nameresolving/nameresolver,
     nameresolving/mockresolver,
+    wire,
   ]
 import ../../stubs/transportstub
-import ../../tools/[unittest, crypto, bufferstream, switch_builder, multiaddress]
+import
+  ../../tools/
+    [unittest, crypto, bufferstream, switch_builder, multiaddress, stall_server]
 
 proc makeAutonatSwitch(nameResolver: NameResolver = nil): Switch =
   return makeStandardSwitchBuilder(TcpAutoAddress)
@@ -107,6 +110,25 @@ suite "Autonat":
     let maddr = await AutonatClient.new().dialMe(src, dst.peerId, dst.peerAddrs)
     check maddr in src.peerAddrs
     await allFutures(src.stop(), dst.stop())
+
+  asyncTest "QUIC dial back uses a new port of the server":
+    let
+      stallServer = startQuicStallServer()
+      dst = makeStandardSwitch(QuicAutoAddress)
+      autonat = Autonat.new(dst, dialTimeout = 200.milliseconds)
+    await dst.start()
+    defer:
+      await allFutures(dst.stop(), stallServer.stop())
+
+    let
+      listenPort = initTAddress(dst.peerAddrs[0]).get().port
+      response = await autonat.dialResponse(
+        PeerId.random(), stallServer.address, @[stallServer.address]
+      )
+    check:
+      response.status == Opt.some(ResponseStatus.DialError)
+      stallServer.dialers.len > 0
+      not stallServer.dialers.anyIt(it.port == listenPort)
 
   asyncTest "dialMe handles dial error msg":
     let
