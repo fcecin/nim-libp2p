@@ -16,7 +16,9 @@ import ./[autorelayservice, hpservice, reachabilityobservers]
 
 export portmapper, reachabilityobservers
 export OnReservationHandler, AutonatV2ServiceConfig, AutonatV2Service
-export Relay, RelayClient
+export
+  Relay, RelayClient, HPServiceConfig, CloseRelayCheck, UpgradeAttemptHandler,
+  HPUpgradeRole, HPUpgradeMethod, HPUpgradeOutcome, PeerAddressPolicy
 
 logScope:
   topics = "libp2p nat-traversal"
@@ -52,6 +54,7 @@ type
     maxNumRelays*: int
     onReservation*: OnReservationHandler
     scheduleInterval*: Opt[Duration]
+    hpConfig*: HPServiceConfig
 
   NATConfig* = object
     ## Hole punching defaults to AutoNAT v1 unless reachability is configured.
@@ -212,16 +215,19 @@ proc holePunchingConfig*(
     maxNumRelays: int = 1,
     onReservation: OnReservationHandler = nil,
     scheduleInterval = Opt.none(Duration),
+    hpConfig = HPServiceConfig(),
 ): NATConfig =
   ## AutoRelay + DCUtR. Combine with autonatConfig to select the probe service.
   ## scheduleInterval applies only to the implicit v1 service and cannot be
   ## combined with explicit reachability configuration.
+  ## hpConfig has the settings of the direct connection upgrades.
   NATConfig(
     holePunching: Opt.some(
       HolePunchingConfig(
         maxNumRelays: maxNumRelays,
         onReservation: onReservation,
         scheduleInterval: scheduleInterval,
+        hpConfig: hpConfig,
       )
     )
   )
@@ -464,7 +470,7 @@ proc setupHolePunching(
 
   let autoRelay =
     AutoRelayService.new(hp.maxNumRelays, self.relayClient, hp.onReservation, self.rng)
-  self.holePunching = HPService.new(nil, autoRelay, self.observers)
+  self.holePunching = HPService.new(nil, autoRelay, self.observers, hp.hpConfig)
   ok()
 
 proc setupAutonatV1(self: NATService, switch: Switch, r: ReachabilityConfig) =
