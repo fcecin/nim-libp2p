@@ -110,8 +110,25 @@ type
     case kind*: PeerEventKind
     of PeerEventKind.Joined, PeerEventKind.Identified:
       initiator*: bool
+      conn*: RawConn
+        ## The connection that made the peer join, or that completed identify.
+        ## It is the same object as the `connection` of its muxer in `getConnections`.
+        ## It is nil when the caller of `triggerPeerEvents` does not set it.
     else:
       discard
+
+func shortLog*(event: PeerEvent): string =
+  case event.kind
+  of PeerEventKind.Joined, PeerEventKind.Identified:
+    $event.kind & "(initiator=" & $event.initiator & ", conn=" & shortLog(event.conn) &
+      ")"
+  else:
+    $event.kind
+
+chronicles.formatIt(PeerEvent):
+  shortLog(it)
+
+type
 
   PeerEventHandler* = proc(peerId: PeerId, event: PeerEvent): Future[void] {.
     gcsafe, async: (raises: [CancelledError])
@@ -629,7 +646,12 @@ proc storeMuxer*(
 
   # a sibling muxer of a new peer can be dropped before it emits Joined
   let joinedEvent = c.triggerPeerEvents(
-    peerId, PeerEvent(kind: PeerEventKind.Joined, initiator: dir == Direction.Out)
+    peerId,
+    PeerEvent(
+      kind: PeerEventKind.Joined,
+      initiator: dir == Direction.Out,
+      conn: muxer.connection,
+    ),
   )
   c.backgroundFuts.trackFut(joinedEvent)
 

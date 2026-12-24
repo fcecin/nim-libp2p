@@ -575,7 +575,8 @@ proc finishUpgrade(
       MultiStreamError, LPStreamError, MuxerError:
     return err(getCurrentExceptionMsg(), DialerIdentifyCause)
   await self.connManager.triggerPeerEvents(
-    muxed.connection.peerId, PeerEvent(kind: PeerEventKind.Identified, initiator: true)
+    muxed.connection.peerId,
+    PeerEvent(kind: PeerEventKind.Identified, initiator: true, conn: muxed.connection),
   )
 
   finished = true
