@@ -7,29 +7,46 @@ import bearssl, chronos, std/[importutils, tables, times], stew/byteutils
 import
   ../../../libp2p/[
     builders,
+    connmanager,
     switch,
+    muxers/yamux/yamux,
     protocols/connectivity/relay/relay,
     protocols/connectivity/relay/messages,
     protocols/connectivity/relay/utils,
     protocols/connectivity/relay/client,
     protocols/connectivity/relay/rconn,
+    protocols/connectivity/relay/relay_metrics,
     signed_envelope,
     peerid,
+    stream/bridgestream,
   ]
-import ../../tools/[unittest, crypto, switch_builder, multiaddress, bufferstream]
+import
+  ../../tools/
+    [unittest, crypto, switch_builder, multiaddress, bufferstream, metrics_utils]
 
 proc createSwitch(r: Relay = nil, useYamux: bool = false): Switch =
-  var builder = makeStandardSwitchBuilder(TcpWildcardAddress).withCircuitRelay(r)
+  let builder =
+    if useYamux:
+      # `makeStandardSwitchBuilder` adds mplex first, so peers do not select yamux.
+      SwitchBuilder
+        .new()
+        .withRng(rng())
+        .withNoise()
+        .withAddress(TcpWildcardAddress)
+        .withTcpTransport()
+        .withYamux()
+    else:
+      makeStandardSwitchBuilder(TcpWildcardAddress)
 
-  if useYamux:
-    builder = builder.withYamux()
-
-  return builder.build()
+  return builder.withCircuitRelay(r).build()
 
 const
   AbcTestCodec = ProtoCodec("/abctest")
   BcaTestCodec = ProtoCodec("/bcatest")
   CabTestCodec = ProtoCodec("/cabtest")
+
+proc writeReserve(stream: Stream) {.async.} =
+  await stream.writeLp(encode(HopMessage(msgType: Opt.some(HopMessageType.Reserve))))
 
 proc createMockRelay(expire: uint64): Switch =
   let
@@ -164,6 +181,40 @@ suite "Circuit Relay V2":
         len(sent.writes) == 1
         not conn.closed()
       await conn.close()
+
+  suite "Hop read timeout":
+    asyncTeardown:
+      checkTrackers()
+
+    asyncTest "timeout covers the full message":
+      let
+        relay = Relay.new(hopReadTimeout = 100.millis)
+        (client, server) = bridgedConnections()
+        handled = relay.handleHopStreamV2(server)
+
+      # This length prefix has no message after it.
+      await client.write(@[byte 2])
+      await handled
+
+      check server.wasResetLocally()
+
+    asyncTest "timeout of zero or less gives the default":
+      for timeout in [ZeroDuration, chronos.seconds(-1)]:
+        checkpoint "hopReadTimeout " & $timeout
+        let
+          relay = Relay.new(hopReadTimeout = timeout)
+          (client, server) = bridgedConnections()
+          handled = relay.handleHopStreamV2(server)
+        check await handled.isBlockedAfter(50.millis)
+
+        # A relay that is not started reads the message and refuses it.
+        await client.writeReserve()
+        await handled
+        let reply = HopMessage.decode(await client.readLp(RelayMsgSize)).get()
+        check:
+          reply.status == StatusV2.ReservationRefused
+          not server.wasResetLocally()
+        await client.close()
 
   suite "Voucher":
     test "Reject signed vouchers with missing required fields":
@@ -304,6 +355,29 @@ suite "Circuit Relay V2":
 
       expect ReservationError:
         discard await cl2.reserve(rel.peerId, rel.peerAddrs)
+
+    asyncTest "Reserve that the relay reads after the peer left adds no reservation":
+      privateAccess(Relay)
+      let
+        refusalsBefore =
+          metricValue(libp2p_relay_reservation_attempts, ["not_connected"])
+        (client, server) = bridgedConnections()
+      server.peerId = src1.peerId
+      let handled = rv2.handleHopStreamV2(server)
+
+      await rel.disconnect(src1)
+      check:
+        not rel.isConnected(src1)
+        rv2.rsvp.len == 0
+
+      await client.writeReserve()
+      await handled
+      check:
+        rv2.rsvp.len == 0
+        metricValue(libp2p_relay_reservations_active) == 0
+        metricValue(libp2p_relay_reservation_attempts, ["not_connected"]) ==
+          refusalsBefore + 1
+        server.wasResetLocally()
 
     asyncTest "tryReserve returns a refused reservation as an error":
       let res = await cl2.tryReserve(rel.peerId, rel.peerAddrs)
@@ -476,6 +550,29 @@ suite "Circuit Relay V2":
           "test4" == string.fromBytes(await stream.readLp(1024))
         await allFutures(stream.close())
         await allFutures(src.stop(), dst.stop(), rel.stop())
+
+      asyncTest "Relay resets a hop stream that sends no message":
+        let hopReadTimeout = 100.millis
+        await src.start()
+        for relay in [
+          Relay.new(hopReadTimeout = hopReadTimeout),
+          RelayClient.new(canHop = true, hopReadTimeout = hopReadTimeout),
+        ]:
+          rel = createSwitch(relay, useYamux)
+          await rel.start()
+          await src.connect(rel)
+          # When a read is cancelled, mplex resets the stream, but yamux does not.
+          check (src.connManager.selectMuxer(rel.peerId) of Yamux) == useYamux
+
+          let start = Moment.now()
+          stream = await src.dial(rel.peerId, RelayV2HopCodec)
+          expect LPStreamResetError:
+            discard await stream.readLp(RelayMsgSize)
+          check Moment.now() - start < DefaultHopReadTimeout
+
+          await stream.close()
+          await rel.stop()
+        await src.stop()
 
       asyncTest "Connection duration exceeded":
         ldur = 3
