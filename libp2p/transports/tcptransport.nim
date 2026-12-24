@@ -7,7 +7,7 @@
 
 import ../logging
 import std/[sequtils, strformat]
-import chronos, chronicles
+import chronos, chronos/oserrno, chronicles
 import ../results
 import
   ./transport,
@@ -23,11 +23,26 @@ logScope:
 
 export transport, connection, upgrade
 
+when defined(windows):
+  const
+    # `chronos/oserrno` does not have these two codes.
+    WSAEADDRNOTAVAIL = OSErrorCode(10049)
+    ERROR_DUP_NAME = OSErrorCode(52)
+
 const
   TcpInvalidLocalAddressCause = "TcpTransport.start got invalid local address"
   TcpListenCause = "TcpTransport.start failed to listen on"
   TcpTransportTrackerName* = "libp2p.tcptransport"
   AcceptRetryDelay* = 100.millis
+
+  # `connect` gives these codes when a socket cannot use its local address.
+  # For a second connection between the same two addresses, Linux gives `EADDRNOTAVAIL`.
+  # macOS gives `EADDRINUSE`, and `chronos` on Windows gives `ERROR_DUP_NAME`.
+  LocalAddressErrors =
+    when defined(windows):
+      [WSAEADDRINUSE, WSAEADDRNOTAVAIL, ERROR_DUP_NAME]
+    else:
+      [EADDRINUSE, EADDRNOTAVAIL]
 
 type
   AcceptFuture = typeof(default(StreamServer).accept())
@@ -285,6 +300,26 @@ proc findAddressByFamily(
 
   Opt.none(TransportAddress)
 
+proc connectFrom(
+    self: TcpTransport, local: Opt[TransportAddress], remote: TransportAddress
+): Future[StreamTransport] {.async: (raises: [common.TransportError, CancelledError]).} =
+  ## Connect to `remote` from `local`.
+  ## Use an ephemeral port if there is no `local`, or if the OS cannot use it.
+  if local.isSome():
+    try:
+      return await connect(
+        remote,
+        flags = self.clientFlags + {SocketFlags.ReusePort},
+        localAddress = local.get(),
+      )
+    except TransportOsError as exc:
+      if exc.code notin LocalAddressErrors:
+        raise exc
+      debug "Cannot dial from the listen address, using an ephemeral port",
+        address = $remote, localAddress = $local.get(), err = exc.msg
+
+  await connect(remote, flags = self.clientFlags)
+
 method dial*(
     self: TcpTransport,
     hostname: string,
@@ -309,13 +344,7 @@ method dial*(
   trace "Transport connection started", peerId, address = $address
   let transp =
     try:
-      await(
-        if local.isSome():
-          self.clientFlags.incl(SocketFlags.ReusePort)
-          connect(ta, flags = self.clientFlags, localAddress = local.get())
-        else:
-          connect(ta, flags = self.clientFlags)
-      )
+      await self.connectFrom(local, ta)
     except CancelledError as exc:
       raise exc
     except CatchableError as exc:
