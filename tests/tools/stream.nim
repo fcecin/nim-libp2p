@@ -3,6 +3,8 @@
 
 import chronos, stew/byteutils
 import ../../libp2p/stream/connection
+import ../../libp2p/protocols/secure/secure
+import ../../libp2p/protocols/connectivity/relay/rconn
 
 proc newData*(size: int, val: byte = byte(0xFF)): seq[byte] =
   var data = newSeq[byte](size)
@@ -68,3 +70,9 @@ proc newHeldOpenStream*(inner: Connection): HeldOpenStream =
   let stream = HeldOpenStream(inner: inner)
   stream.initStream()
   stream
+
+proc newRelayedConnection*(peerId: PeerId, dir: Direction): Connection =
+  ## Has the same wrappers as the upgraded connection of a circuit relay.
+  let relayConn =
+    RelayConnection.new(Connection.new(peerId, dir), limitDuration = 0, limitData = 0)
+  SecureConn.new(relayConn, peerId, Opt.none(MultiAddress), Opt.none(MultiAddress))

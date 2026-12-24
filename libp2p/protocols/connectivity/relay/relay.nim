@@ -20,7 +20,6 @@ import
   ../../../protocols/protocol,
   ../../../errors,
   ../../../utils/heartbeat,
-  ../../../utils/future,
   ../../../signed_envelope
 
 # TODO:3628
@@ -31,7 +30,7 @@ import
 # * Better reservation management ie find a way to re-reserve when the end is nigh
 
 import std/times
-export chronicles
+export chronicles, rconn.isRelayed
 
 const
   RelayMsgSize* = 4096
@@ -95,14 +94,6 @@ proc createReserveResponse(
       status: Opt.some(Ok),
     )
   return ok(msg)
-
-proc isRelayed*(stream: Stream): bool =
-  var wrappedConn = stream
-  while not isNil(wrappedConn):
-    if wrappedConn of RelayConnection:
-      return true
-    wrappedConn = wrappedConn.getWrapped()
-  return false
 
 proc handleReserve(
     r: Relay, stream: Stream

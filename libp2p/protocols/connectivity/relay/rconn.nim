@@ -54,6 +54,19 @@ method resetImpl*(self: RelayConnection): Future[void] {.async: (raises: []).} =
 method getWrapped*(self: RelayConnection): Connection =
   self.stream
 
+proc isRelayed*(stream: Stream): bool =
+  ## Returns true when `stream` goes through a circuit relay.
+  ## The search stops at a nil or self wrapper, as in `getUnderlying`.
+  var conn = stream
+  while not conn.isNil():
+    if conn of RelayConnection:
+      return true
+    let wrapped = conn.getWrapped()
+    if wrapped == conn:
+      break
+    conn = wrapped
+  false
+
 proc new*(
     T: typedesc[RelayConnection],
     stream: Stream,
