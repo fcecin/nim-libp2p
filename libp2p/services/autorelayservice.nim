@@ -5,7 +5,7 @@
 
 import chronos, chronicles, times, tables, sequtils
 import ../logging
-import ../switch, ../protocols/connectivity/relay/[client, utils]
+import ../[multicodec, switch], ../protocols/connectivity/relay/[client, utils]
 
 logScope:
   topics = "libp2p auto-relay"
@@ -49,12 +49,14 @@ proc reserveAndUpdate(
 ) {.async: (raises: [CatchableError]).} =
   # CatchableError used to simplify raised errors here, as there could be 
   # many different errors raised but caller don't really care what is cause of error
+  let circuitPart = MultiAddress.init(multiCodec("p2p-circuit")).tryGet()
   while self.running:
     let rsvp = await self.client.reserve(relayPid).wait(ReservationTimeout)
     if not self.running:
       return
     let
-      relayedAddr = rsvp.addrs.mapIt(MultiAddress.init($it & "/p2p-circuit").tryGet())
+      # In text, a path such as `/unix/x` includes all the parts after it.
+      relayedAddr = rsvp.addrs.mapIt(it.concat(circuitPart).tryGet())
       ttl = rsvp.expire.int64 - times.getTime().toUnix
     if ttl <= 60:
       if self.lifetimeWarnings.allowLog():
@@ -216,6 +218,10 @@ method stop*(
 
 proc getAddresses*(self: AutoRelayService): seq[MultiAddress] =
   concat(toSeq(self.relayAddresses.values))
+
+func reservedRelayAddresses*(self: AutoRelayService): Table[PeerId, seq[MultiAddress]] =
+  ## The circuit addresses of this node, for each relay that gave a reservation.
+  self.relayAddresses
 
 proc new*(
     T: typedesc[AutoRelayService],
