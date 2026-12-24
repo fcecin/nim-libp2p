@@ -72,6 +72,14 @@ suite "Circuit Relay V2":
       Relay.new().codecs == @[RelayV2HopCodec]
       Relay.new(circuitRelayV1 = true).codecs == @[RelayV1Codec]
 
+  test "RelayClient serves v1 only when v1 is enabled":
+    check:
+      RelayClient.new().codecs == @[RelayV2StopCodec]
+      RelayClient.new(canHop = true).codecs == @[RelayV2HopCodec, RelayV2StopCodec]
+      RelayClient.new(circuitRelayV1 = true).codecs == @[RelayV1Codec, RelayV2StopCodec]
+      RelayClient.new(canHop = true, circuitRelayV1 = true).codecs ==
+        @[RelayV1Codec, RelayV2HopCodec, RelayV2StopCodec]
+
   test "Relay clamps the reservation TTL to MaxReservationTTL":
     let ttl = MaxReservationTTL + initDuration(hours = 1)
     check:
@@ -430,6 +438,31 @@ suite "Circuit Relay V2":
         dst = createSwitch(dstCl, useYamux)
         rel = createSwitch(nil, useYamux)
 
+      proc greet(
+          stream: Stream, proto: ProtoCodec
+      ) {.async: (raises: [CancelledError]).} =
+        try:
+          await stream.writeLp("hello")
+        except LPStreamError:
+          raiseAssert "LPStreamError while handling connection"
+        finally:
+          await stream.close()
+
+      proc startCircuit(): Future[MultiAddress] {.async.} =
+        ## Starts the switches and reserves a slot for `dst` on `rel`.
+        ## Returns the circuit address through `rel`.
+        proto.handler = greet
+        dst.mount(proto)
+        await rel.start()
+        await src.start()
+        await dst.start()
+        await src.connect(rel)
+        await dst.connect(rel)
+        rsvp = await dstCl.reserve(rel.peerId, rel.peerAddrs)
+        MultiAddress
+          .init($rel.peerAddrs[0] & "/p2p/" & $rel.peerId & "/p2p-circuit")
+          .get()
+
       asyncTest "Connection succeed":
         proto.handler = proc(
             stream: Stream, proto: ProtoCodec
@@ -476,6 +509,77 @@ suite "Circuit Relay V2":
           "test4" == string.fromBytes(await stream.readLp(1024))
         await allFutures(stream.close())
         await allFutures(src.stop(), dst.stop(), rel.stop())
+
+      asyncTest "RelayClient that can hop relays a v2 connection":
+        # Peers use the codec that `rel` advertises, so it must be the v2 hop.
+        rel = createSwitch(RelayClient.new(canHop = true), useYamux)
+        let circuit = await startCircuit()
+
+        stream = await src.dial(dst.peerId, @[circuit], customProtoCodec)
+        check "hello" == string.fromBytes(await stream.readLp(1024))
+        await stream.close()
+        await allFutures(src.stop(), dst.stop(), rel.stop())
+
+      asyncTest "allowStop selects the relays that can deliver a connection":
+        # `allowStop` gets the peer ID of the relay, not that of the source.
+        var allowedPeer = src.peerId
+        dstCl.allowStop = proc(peerId: PeerId): bool =
+          peerId == allowedPeer
+        rel = createSwitch(Relay.new(), useYamux)
+        let circuit = await startCircuit()
+
+        expect DialFailedError:
+          stream = await src.dial(dst.peerId, @[circuit], customProtoCodec)
+
+        allowedPeer = rel.peerId
+        stream = await src.dial(dst.peerId, @[circuit], customProtoCodec)
+        check "hello" == string.fromBytes(await stream.readLp(1024))
+        await stream.close()
+        await allFutures(src.stop(), dst.stop(), rel.stop())
+
+      asyncTest "allowStop rejects a relay before the client reads its request":
+        let refuseAll = proc(peerId: PeerId): bool =
+          false
+        dstCl = RelayClient.new(allowStop = refuseAll)
+        dst = createSwitch(dstCl, useYamux)
+        await rel.start()
+        await dst.start()
+
+        var accepted = 0
+        dstCl.onNewConnection = proc(
+            conn: RawConn, duration: uint32, data: uint64
+        ) {.async: (raises: [CancelledError]).} =
+          accepted.inc()
+
+        stream = await rel.dial(dst, RelayV2StopCodec)
+        let reply = StopMessage.decode(await stream.readLp(RelayMsgSize)).get()
+        check:
+          reply.msgType == StopMessageType.Status
+          reply.status == StatusV2.PermissionDenied
+
+        let request = StopMessage(
+          msgType: Opt.some(StopMessageType.Connect),
+          peer: Opt.some(Peer(peerId: Opt.some(src.peerId))),
+        )
+        await stream.writeLp(encode(request))
+        expect LPStreamError:
+          discard await stream.readLp(RelayMsgSize)
+        check accepted == 0
+        await stream.close()
+        await allFutures(dst.stop(), rel.stop())
+
+      asyncTest "Malformed STOP request gets a STOP status":
+        await rel.start()
+        await dst.start()
+
+        stream = await rel.dial(dst, RelayV2StopCodec)
+        await stream.writeLp(@[0xff'u8]) # a field tag that does not end
+        let reply = StopMessage.decode(await stream.readLp(RelayMsgSize)).get()
+        check:
+          reply.msgType == StopMessageType.Status
+          reply.status == StatusV2.MalformedMessage
+        await stream.close()
+        await allFutures(dst.stop(), rel.stop())
 
       asyncTest "Connection duration exceeded":
         ldur = 3
@@ -652,6 +756,9 @@ suite "Circuit Relay V2":
         ) {.async: (raises: [CancelledError]).} =
           await stream.reset()
 
+        # A v2 hop rejects a peer that comes through a relay, so rel2 and dst use v1.
+        dstCl = RelayClient.new(circuitRelayV1 = true)
+        dst = createSwitch(dstCl, useYamux)
         let
           rel2Cl = RelayClient.new(canHop = true, circuitRelayV1 = true)
           rel2 = createSwitch(rel2Cl, useYamux)
