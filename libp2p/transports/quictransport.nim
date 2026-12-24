@@ -17,7 +17,8 @@ import
   ../stream/connection,
   ../upgrademngrs/upgrade,
   ../utils/opt,
-  ../utils/future
+  ../utils/future,
+  ../utils/zeroqueue
 import ./transport
 import tls/certificate
 
@@ -32,6 +33,8 @@ logScope:
 const
   QuicHolePunchPacketSize* = 64
   CodeOutOfRange = 0x1008'u32
+  DrainChunkBytes = 4096
+  MaxUnreadBytes = 64 * 1024 ## Limit of the data that a closed stream keeps for reads.
   QuicAddressFamilyCause = "client supports only IPv4/IPv6 address"
   QuicCertCountCause = "certificate count is not one"
   QuicCertGenerateCause = "cannot generate certificate"
@@ -57,6 +60,10 @@ type
   QuicStream* = ref object of P2PConnection
     session: QuicSession
     stream: LsquicStream
+    unread: ZeroQueue ## Data that `drain` read and no `readOnce` took.
+    drained: bool ## `drain` ended.
+    unreadChanged: AsyncEvent ## Fires when `unread` gets data or `drained` changes.
+    finishFut: Future[void].Raising([]) ## Runs from a local close to the release.
 
   QuicSession* = ref object of P2PConnection
     connection: QuicConnection
@@ -86,6 +93,7 @@ proc new(
   let quicstream = QuicStream(
     session: session,
     stream: stream,
+    unreadChanged: newAsyncEvent(),
     muxerStreamId: Opt.some(stream.id),
     timeout: timeout,
     observedAddr: oaddr,
@@ -105,7 +113,8 @@ method getWrapped*(self: QuicStream): P2PConnection =
 
 when defined(libp2p_agents_metrics):
   proc trackPeerIdentity(s: QuicSession) =
-    if not s.tracked and s.shortAgent.len > 0:
+    # A read or a write can end after `close` removed the peer from the gauge.
+    if not s.tracked and not s.isClosed and s.shortAgent.len > 0:
       libp2p_peers_identity.inc(labelValues = [s.shortAgent])
       s.tracked = true
 
@@ -113,6 +122,39 @@ when defined(libp2p_agents_metrics):
     if s.tracked:
       libp2p_peers_identity.dec(labelValues = [s.shortAgent])
       s.tracked = false
+
+proc countRead(stream: QuicStream, bytes: int) =
+  libp2p_network_bytes.inc(bytes.int64, labelValues = ["in"])
+  when defined(libp2p_agents_metrics):
+    stream.session.trackPeerIdentity()
+    if stream.session.tracked:
+      libp2p_peers_traffic_read.inc(bytes.int64, labelValues = [stream.shortAgent])
+
+proc drain(stream: QuicStream) {.async: (raises: []).} =
+  ## Reads the native stream until the peer ends it.
+  ## Stops when `unread` is full. The flow control of the stream then stops the peer,
+  ## and later reads take the rest from the native stream.
+  var chunk = newSeqUninit[byte](DrainChunkBytes)
+  try:
+    while stream.unread.len < MaxUnreadBytes:
+      let bytes = await stream.stream.readOnce(addr chunk[0], chunk.len)
+      if bytes == 0:
+        break
+      stream.countRead(bytes)
+      stream.unread.push(chunk[0 ..< bytes])
+      stream.unreadChanged.fire()
+  except CancelledError, StreamError:
+    discard # The next `readOnce` gets the error from the native stream.
+
+proc takeUnread(
+    stream: QuicStream, pbytes: pointer, nbytes: int
+): Future[int] {.async: (raises: [CancelledError]).} =
+  ## Takes data that `drain` read, and waits for it while `drain` runs.
+  ## Returns 0 when `drain` ended and no data is left.
+  while stream.unread.isEmpty() and not stream.drained:
+    stream.unreadChanged.clear()
+    await stream.unreadChanged.wait()
+  stream.unread.consumeTo(pbytes, nbytes)
 
 method readOnce*(
     stream: QuicStream, pbytes: pointer, nbytes: int
@@ -122,6 +164,13 @@ method readOnce*(
 
   if stream.atEof:
     raise newLPStreamRemoteClosedError()
+
+  if stream.isClosed:
+    # A local close ends only the write side.
+    let bytes = await stream.takeUnread(pbytes, nbytes)
+    if bytes > 0:
+      stream.activity = true
+      return bytes
 
   var readLen: int
   try:
@@ -134,11 +183,7 @@ method readOnce*(
     return 0
 
   stream.activity = true
-  libp2p_network_bytes.inc(readLen.int64, labelValues = ["in"])
-  when defined(libp2p_agents_metrics):
-    stream.session.trackPeerIdentity()
-    if stream.session.tracked:
-      libp2p_peers_traffic_read.inc(readLen.int64, labelValues = [stream.shortAgent])
+  stream.countRead(readLen)
   return readLen
 
 method write*(
@@ -168,6 +213,26 @@ method closeWrite*(stream: QuicStream) {.async: (raises: []).} =
   except CancelledError, StreamError:
     discard
 
+proc release(stream: QuicStream) {.async: (raises: []).} =
+  ## Takes the stream out of its session, stops its idle timer and wakes `join`.
+  if stream.closeEvent.isSet():
+    return
+  stream.session.streams.excl(stream)
+  await procCall P2PConnection(stream).closeImpl()
+
+proc finish(stream: QuicStream) {.async: (raises: []).} =
+  ## Runs after a local close, and releases the stream when the native stream ends.
+  ## LSQUIC frees the native stream only after a read gets the end of the peer.
+  ## `drain` does this read, because a caller can stop at `close`.
+  await stream.drain()
+  stream.drained = true
+  stream.unreadChanged.fire()
+
+  await noCancel stream.stream.closed.wait()
+  if not stream.stream.isEof:
+    stream.unread.clear() # After a reset or a lost connection, reads must fail.
+  await stream.release()
+
 method join*(stream: QuicStream) {.async: (raises: [CancelledError]).} =
   # After FIN, a peer can still stop our writes while no I/O is pending.
   let local = stream.closeEvent.wait()
@@ -176,6 +241,7 @@ method join*(stream: QuicStream) {.async: (raises: [CancelledError]).} =
     await (local or native)
     if not stream.isClosed:
       await stream.close()
+    await local
   finally:
     await local.cancelAndWait()
     await native.cancelAndWait()
@@ -193,16 +259,14 @@ method remoteResetCode*(stream: QuicStream): Opt[uint32] =
 method resetImpl*(stream: QuicStream) {.async: (raises: []).} =
   stream.stream.reset(stream.localResetCode.get(0'u32))
   stream.isEof = true
-  stream.session.streams.excl(stream)
-  await procCall P2PConnection(stream).closeImpl()
+  await stream.release()
 
 method closeImpl*(stream: QuicStream) {.async: (raises: []).} =
-  try:
-    await stream.stream.close()
-  except CancelledError, StreamError:
-    discard
-  stream.session.streams.excl(stream)
-  await procCall P2PConnection(stream).closeImpl()
+  ## Ends the write side only.
+  ## The stream stays in its session, with its idle timer, until the native stream ends.
+  ## So `reset` and the idle timeout can end the stream of a silent peer.
+  stream.finishFut = stream.finish()
+  await stream.closeWrite()
 
 # Session
 method closed*(session: QuicSession): bool {.raises: [].} =
@@ -215,10 +279,15 @@ method close*(session: QuicSession) {.async: (raises: []).} =
 
   session.isClosed = true
 
-  let streams = session.streams
-  session.streams.clear()
+  # A stream that ends leaves `session.streams`, so use a copy.
+  let streams = toSeq(session.streams)
   await noCancel allFutures(streams.mapIt(it.close()))
   session.connection.close()
+  # After this close, LSQUIC can keep a native stream until the peer answers.
+  for stream in streams:
+    if not stream.stream.closed.isSet():
+      stream.stream.abort()
+  await noCancel allFutures(streams.mapIt(it.finishFut).filterIt(not it.isNil))
   when defined(libp2p_agents_metrics):
     session.untrackPeerIdentity()
   await procCall P2PConnection(session).closeImpl()
