@@ -13,6 +13,7 @@ import
     transports/tls/certificate,
     upgrademngrs/upgrade,
     utils/future,
+    utils/zeroqueue,
     muxers/muxer,
     protocols/ping,
     switch,
@@ -1037,13 +1038,15 @@ suite "Quic stream close":
     defer:
       await muxers.close()
 
-    let received = libp2p_network_bytes.metricValue(["in"])
+    privateAccess(QuicStream)
     let stream = await muxers.clientMuxer.newStream()
     await stream.write("ping")
     await stream.close()
-    checkUntilTimeout:
-      # The peer reads nothing, so these are the bytes of the reply.
-      libp2p_network_bytes.metricValue(["in"]) == received + 5
+    let qs = QuicStream(stream)
+    while qs.unread.len < 5 and not qs.drained:
+      qs.unreadChanged.clear()
+      await qs.unreadChanged.wait()
+    check qs.unread.len == 5
 
     peerCanReset.fire()
     check await stream.released()
@@ -1239,12 +1242,17 @@ suite "Quic stream close":
           (muxers.serverMuxer, accepted)
       # Only the session. `muxer.close` waits for the handlers too, which hides a stream
       # that ends after its session.
+      privateAccess(QuicSession)
+      privateAccess(lsquic.Connection)
       await muxer.connection.close()
       check:
         streams.allIt(it.closed and it.closeEvent.isSet() and it.native.closed.isSet())
         muxer.getStreams().len == 0
-      checkUntilTimeout:
-        (opened & accepted).allIt(it.native.closedByEngine)
+      await allFutures(
+        QuicSession(muxers.clientMuxer.connection).connection.closed,
+        QuicSession(muxers.serverMuxer.connection).connection.closed,
+      )
+      check (opened & accepted).allIt(it.native.closedByEngine)
 
   asyncTest "muxer close does not wait for the engine to end the streams":
     privateAccess(QuicSession)
