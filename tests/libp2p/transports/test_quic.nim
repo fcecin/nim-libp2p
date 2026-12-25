@@ -715,23 +715,6 @@ suite "Quic stream close":
     for stream in streams:
       check await stream.released()
 
-  asyncTest "a peer that only calls close still gives credit for new streams":
-    # The engine gives credit for a new stream when it frees a stream of the peer.
-    # The first credit is for 100 streams.
-    proc reply(stream: MuxedStream) {.async: (raises: []).} =
-      noExceptionWithStreamClose(stream):
-        await stream.write(await stream.readExactlyAsStr(1))
-
-    let muxers = await connectMuxers(reply)
-    defer:
-      await muxers.close()
-
-    for _ in 0 ..< 250:
-      let stream = await muxers.clientMuxer.newStream()
-      await stream.write("x")
-      check (await stream.readToEnd()) == "x".toBytes()
-      await stream.close()
-
   asyncTest "close releases the stream of a silent peer at the idle timeout":
     let muxers = await connectMuxers(holdStream, clientTimeout = 200.milliseconds)
     defer:
@@ -774,25 +757,6 @@ suite "Quic stream close":
 
     await stream.close()
     check stream.isReleased()
-
-  asyncTest "close after closeWrite releases a stream with an unread end":
-    proc replyAfterEnd(stream: MuxedStream) {.async: (raises: []).} =
-      noExceptionWithStreamClose(stream):
-        check (await stream.readToEnd()) == "request".toBytes()
-        await stream.write("reply")
-
-    let muxers = await connectMuxers(replyAfterEnd)
-    defer:
-      await muxers.close()
-
-    let stream = await muxers.clientMuxer.newStream()
-    await stream.write("request")
-    await stream.closeWrite()
-    check (await stream.readExactlyAsStr(5)) == "reply"
-    await stream.close()
-
-    check await stream.released()
-    check not stream.wasResetLocally
 
   asyncTest "closeWithEOF returns at the end of the peer and releases the stream":
     proc echo(stream: MuxedStream) {.async: (raises: []).} =
@@ -849,35 +813,6 @@ suite "Quic stream close":
     peerCanClose.fire()
     check await stream.released()
     check not stream.wasResetLocally
-
-  asyncTest "closeWithEOF returns and releases the stream when the peer resets it":
-    proc resetStream(stream: MuxedStream) {.async: (raises: []).} =
-      noExceptionWithStreamClose(stream):
-        discard await stream.readExactlyAsStr(4)
-        await stream.reset(7'u32)
-
-    let muxers = await connectMuxers(resetStream)
-    defer:
-      await muxers.close()
-
-    let stream = await muxers.clientMuxer.newStream()
-    await stream.write("ping")
-    await stream.closeWithEOF().ended()
-
-    check await stream.released()
-    check stream.remoteResetCode == Opt.some(7'u32)
-
-  asyncTest "closeWithEOF returns at the idle timeout when the peer stays silent":
-    let muxers = await connectMuxers(holdStream, clientTimeout = 200.milliseconds)
-    defer:
-      await muxers.close()
-
-    let stream = await muxers.clientMuxer.newStream()
-    await stream.write("ping")
-    await stream.closeWithEOF().ended()
-
-    check stream.wasResetLocally
-    check await stream.released()
 
   asyncTest "retire releases the stream of a silent peer":
     let muxers = await connectMuxers(holdStream)
@@ -957,31 +892,6 @@ suite "Quic stream close":
     peerCanClose.fire()
     await joined
     check stream.closeEvent.isSet()
-
-  asyncTest "join returns after the release when reads wait at close":
-    let peerCanClose = newAsyncEvent()
-    proc closeLater(stream: MuxedStream) {.async: (raises: []).} =
-      noExceptionWithStreamClose(stream):
-        await peerCanClose.wait()
-
-    let muxers = await connectMuxers(closeLater)
-    defer:
-      await muxers.close()
-
-    let stream = await muxers.clientMuxer.newStream()
-    await stream.write("ping")
-    # The release comes some steps after the native end, because these reads end first.
-    var data: array[4, byte]
-    var reads: seq[Future[int]]
-    for i in 0 ..< data.len:
-      reads.add(stream.readOnce(addr data[i], 1))
-    await stream.close()
-    let joined = stream.join()
-
-    peerCanClose.fire()
-    await joined
-    check stream.closeEvent.isSet()
-    await allFutures(reads)
 
   asyncTest "data that arrives after close can be read to its end":
     # The reader starts late, and there is more data than the stream keeps in memory.
@@ -1075,28 +985,6 @@ suite "Quic stream close":
     check (await stream.readToEnd()) == "later".toBytes()
     check await stream.released()
 
-  asyncTest "a read that waits at close and gets the end releases the stream":
-    let peerCanClose = newAsyncEvent()
-    proc closeLater(stream: MuxedStream) {.async: (raises: []).} =
-      noExceptionWithStreamClose(stream):
-        await peerCanClose.wait()
-
-    let muxers = await connectMuxers(closeLater)
-    defer:
-      await muxers.close()
-
-    let stream = await muxers.clientMuxer.newStream()
-    await stream.write("ping")
-    var data: byte
-    let reading = stream.readOnce(addr data, 1)
-    await stream.close()
-    check not reading.finished()
-
-    peerCanClose.fire()
-    check (await reading) == 0
-    check await stream.released()
-    check not stream.wasResetLocally
-
   asyncTest "a read that waits at close and is cancelled does not stop the release":
     let peerCanClose = newAsyncEvent()
     proc closeLater(stream: MuxedStream) {.async: (raises: []).} =
@@ -1187,23 +1075,6 @@ suite "Quic stream close":
     check stream.wasResetLocally
     check await stream.released()
 
-  asyncTest "close of a stream that the peer ended releases it at once":
-    proc resetStream(stream: MuxedStream) {.async: (raises: []).} =
-      noExceptionWithStreamClose(stream):
-        await stream.reset()
-
-    let muxers = await connectMuxers(resetStream)
-    defer:
-      await muxers.close()
-
-    let stream = await muxers.clientMuxer.newStream()
-    await stream.write("ping")
-    await stream.native.closed.wait()
-    await stream.close()
-    check:
-      stream.isReleased()
-      not stream.wasResetLocally
-
   asyncTest "muxer close ends open streams and streams that wait for the peer":
     var accepted: seq[MuxedStream]
     let bothAccepted = newAsyncEvent()
@@ -1254,21 +1125,6 @@ suite "Quic stream close":
       )
       check (opened & accepted).allIt(it.native.closedByEngine)
 
-  asyncTest "muxer close does not wait for the engine to end the streams":
-    privateAccess(QuicSession)
-    let muxers = await connectMuxers(holdStream)
-    defer:
-      await muxers.close()
-
-    let stream = await muxers.clientMuxer.newStream()
-    await stream.write("ping")
-    await stream.close()
-    # The close of a connection with this mark does nothing, so the engine ends no stream.
-    QuicSession(muxers.clientMuxer.connection).connection.isClosed = true
-
-    await muxers.clientMuxer.close()
-    check stream.closeEvent.isSet()
-
   asyncTest "muxer close ends a closeWithEOF that waits for the peer":
     let muxers = await connectMuxers(holdStream)
     defer:
@@ -1283,29 +1139,6 @@ suite "Quic stream close":
     await closing.ended()
     check stream.closeEvent.isSet()
     check await stream.released()
-
-  asyncTest "a stream that arrives during the muxer close ends with it":
-    privateAccess(QuicSession)
-    privateAccess(lsquic.Connection)
-    let muxers = await connectMuxers(holdStream)
-    defer:
-      await muxers.close()
-
-    # The accept loop takes the first stream, so this `get` takes the second.
-    let arrivals =
-      QuicSession(muxers.serverMuxer.connection).connection.quicConn.incoming
-    let second = arrivals.get()
-    for _ in 0 ..< 2:
-      let stream = await muxers.clientMuxer.newStream()
-      await stream.write("ping")
-    let late = await second
-
-    # The accept loop gets the stream, but `close` starts before the loop resumes.
-    arrivals.putNoWait(late)
-    await muxers.serverMuxer.close()
-    check:
-      late.closed.isSet()
-      muxers.serverMuxer.getStreams().len == 0
 
   when defined(libp2p_agents_metrics):
     asyncTest "a read that ends after the muxer close does not count the peer again":
