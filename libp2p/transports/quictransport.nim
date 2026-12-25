@@ -62,7 +62,8 @@ type
     stream: LsquicStream
     unread: ZeroQueue ## Data that `drain` read and no `readOnce` took.
     drained: bool ## `drain` ended.
-    unreadChanged: AsyncEvent ## Fires when `unread` gets data or `drained` changes.
+    unreadChanged: AsyncEvent ## Fires when `unread` or `drained` changes.
+    unreadSpace: AsyncEvent ## Fires when a read makes space in `unread`.
     finishFut: Future[void].Raising([]) ## Runs from a local close to the release.
 
   QuicSession* = ref object of P2PConnection
@@ -94,6 +95,7 @@ proc new(
     session: session,
     stream: stream,
     unreadChanged: newAsyncEvent(),
+    unreadSpace: newAsyncEvent(),
     muxerStreamId: Opt.some(stream.id),
     timeout: timeout,
     observedAddr: oaddr,
@@ -130,15 +132,38 @@ proc countRead(stream: QuicStream, bytes: int) =
     if stream.session.tracked:
       libp2p_peers_traffic_read.inc(bytes.int64, labelValues = [stream.shortAgent])
 
+proc waitUnreadSpace(stream: QuicStream) {.async: (raises: [CancelledError]).} =
+  ## Waits until a read makes space in `unread`, or until the native stream closes.
+  stream.unreadSpace.clear()
+  let space = stream.unreadSpace.wait()
+  let native = stream.stream.closed.wait()
+  try:
+    await (space or native)
+  finally:
+    await space.cancelAndWait()
+    await native.cancelAndWait()
+
 proc drain(stream: QuicStream) {.async: (raises: []).} =
   ## Reads the native stream until the peer ends it.
-  ## Stops when `unread` is full. The flow control of the stream then stops the peer,
-  ## and later reads take the rest from the native stream.
+  ## Pauses while `unread` is over its limit, and the flow control then stops the peer.
   var chunk = newSeqUninit[byte](DrainChunkBytes)
   try:
-    while stream.unread.len < MaxUnreadBytes:
-      let bytes = await stream.stream.readOnce(addr chunk[0], chunk.len)
-      if bytes == 0:
+    while true:
+      if stream.stream.closed.isSet():
+        break
+      # The end can come after the data that fills `unread`.
+      # One more byte than the limit lets a read wait for that end.
+      let free = MaxUnreadBytes + 1 - stream.unread.len
+      if free <= 0:
+        if stream.stream.isEof:
+          # The end came with the last data, and this read lets LSQUIC free the stream.
+          discard await stream.stream.readOnce(addr chunk[0], 1)
+          break
+        await stream.waitUnreadSpace()
+        continue
+
+      let bytes = await stream.stream.readOnce(addr chunk[0], min(chunk.len, free.int))
+      if bytes == 0 or stream.wasResetLocally:
         break
       stream.countRead(bytes)
       stream.unread.push(chunk[0 ..< bytes])
@@ -151,10 +176,15 @@ proc takeUnread(
 ): Future[int] {.async: (raises: [CancelledError]).} =
   ## Takes data that `drain` read, and waits for it while `drain` runs.
   ## Returns 0 when `drain` ended and no data is left.
-  while stream.unread.isEmpty() and not stream.drained:
+  while stream.unread.isEmpty() and not stream.drained and not stream.wasResetLocally:
     stream.unreadChanged.clear()
     await stream.unreadChanged.wait()
-  stream.unread.consumeTo(pbytes, nbytes)
+  if stream.wasResetLocally:
+    return 0
+  let bytes = stream.unread.consumeTo(pbytes, nbytes)
+  if bytes > 0 and stream.unread.len <= MaxUnreadBytes:
+    stream.unreadSpace.fire()
+  bytes
 
 method readOnce*(
     stream: QuicStream, pbytes: pointer, nbytes: int
@@ -165,9 +195,14 @@ method readOnce*(
   if stream.atEof:
     raise newLPStreamRemoteClosedError()
 
+  if nbytes == 0:
+    return 0
+
   if stream.isClosed:
     # A local close ends only the write side.
     let bytes = await stream.takeUnread(pbytes, nbytes)
+    if stream.wasResetLocally:
+      raise newLPStreamClosedError()
     if bytes > 0:
       stream.activity = true
       return bytes
@@ -175,7 +210,9 @@ method readOnce*(
   var readLen: int
   try:
     readLen = await stream.stream.readOnce(cast[ptr byte](pbytes), nbytes)
-  except StreamError as e:
+  except StreamError:
+    if stream.wasResetLocally:
+      raise newLPStreamClosedError()
     raise newLPStreamResetError()
 
   if readLen == 0:
@@ -229,7 +266,7 @@ proc finish(stream: QuicStream) {.async: (raises: []).} =
   stream.unreadChanged.fire()
 
   await noCancel stream.stream.closed.wait()
-  if not stream.stream.isEof:
+  if stream.wasResetLocally or not stream.stream.isEof:
     stream.unread.clear() # After a reset or a lost connection, reads must fail.
   await stream.release()
 
@@ -257,16 +294,21 @@ method remoteResetCode*(stream: QuicStream): Opt[uint32] =
   Opt.some(code.get().uint32)
 
 method resetImpl*(stream: QuicStream) {.async: (raises: []).} =
+  stream.unread.clear()
+  stream.unreadChanged.fire()
   stream.stream.reset(stream.localResetCode.get(0'u32))
   stream.isEof = true
+  if not stream.finishFut.isNil:
+    await noCancel stream.finishFut
   await stream.release()
 
 method closeImpl*(stream: QuicStream) {.async: (raises: []).} =
   ## Ends the write side only.
   ## The stream stays in its session, with its idle timer, until the native stream ends.
   ## So `reset` and the idle timeout can end the stream of a silent peer.
-  stream.finishFut = stream.finish()
   await stream.closeWrite()
+  # LSQUIC frees the native stream only when the write side ended before that read.
+  stream.finishFut = stream.finish()
 
 # Session
 method closed*(session: QuicSession): bool {.raises: [].} =
@@ -281,12 +323,12 @@ method close*(session: QuicSession) {.async: (raises: []).} =
 
   # A stream that ends leaves `session.streams`, so use a copy.
   let streams = toSeq(session.streams)
-  await noCancel allFutures(streams.mapIt(it.close()))
   session.connection.close()
   # After this close, LSQUIC can keep a native stream until the peer answers.
   for stream in streams:
     if not stream.stream.closed.isSet():
       stream.stream.abort()
+  await noCancel allFutures(streams.mapIt(it.close()))
   await noCancel allFutures(streams.mapIt(it.finishFut).filterIt(not it.isNil))
   when defined(libp2p_agents_metrics):
     session.untrackPeerIdentity()
@@ -304,6 +346,11 @@ proc getStream(
     stream = await session.connection.incomingStream()
   of Direction.Out:
     stream = await session.connection.openStream()
+
+  # The session can close during the wait, and its close does not know this stream.
+  if session.closed:
+    stream.abort()
+    raise newException(ConnectionClosedError, "session is closed")
 
   let timeout = if direction == Direction.In: session.inTimeout else: session.outTimeout
   let qs = QuicStream.new(
