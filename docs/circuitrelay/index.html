@@ -8,10 +8,10 @@
       
       
       
-        <link rel="canonical" href="https://vacp2p.github.io/nim-libp2p/docs/circuitrelay/">
+        <link rel="canonical" href="https://iftech.github.io/nim-libp2p/circuitrelay/">
       
       
-        <link rel="prev" href="../tutorial_4_gossipsub/">
+        <link rel="prev" href="../tutorial_6_peerscoring/">
       
       
       
@@ -19,7 +19,7 @@
       
       
       <link rel="icon" href="https://libp2p.io/img/logo_small.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.6">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -27,10 +27,10 @@
       
     
     
-      <link rel="stylesheet" href="../assets/stylesheets/main.484c7ddc.min.css">
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
       
         
-        <link rel="stylesheet" href="../assets/stylesheets/palette.ab4e12ef.min.css">
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
       
       
 
@@ -49,7 +49,7 @@
       
     
     
-    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -189,13 +189,13 @@
     
     
       <div class="md-header__source">
-        <a href="https://github.com/vacp2p/nim-libp2p" title="Go to repository" class="md-source" data-md-component="source">
+        <a href="https://github.com/iftech/nim-libp2p" title="Go to repository" class="md-source" data-md-component="source">
   <div class="md-source__icon md-icon">
     
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
   </div>
   <div class="md-source__repository">
-    vacp2p/nim-libp2p
+    iftech/nim-libp2p
   </div>
 </a>
       </div>
@@ -234,13 +234,13 @@
   </label>
   
     <div class="md-nav__source">
-      <a href="https://github.com/vacp2p/nim-libp2p" title="Go to repository" class="md-source" data-md-component="source">
+      <a href="https://github.com/iftech/nim-libp2p" title="Go to repository" class="md-source" data-md-component="source">
   <div class="md-source__icon md-icon">
     
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
   </div>
   <div class="md-source__repository">
-    vacp2p/nim-libp2p
+    iftech/nim-libp2p
   </div>
 </a>
     </div>
@@ -440,6 +440,62 @@
                 
   
   
+  
+  
+    <li class="md-nav__item">
+      <a href="../tutorial_5_connmanager/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Connection Manager
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tutorial_6_peerscoring/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Peer Scoring, Protection, and Trimming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
     
   
   
@@ -549,41 +605,41 @@
 <p>Circuit Relay can be used when a node cannot reach another node
 directly, but can reach it through another node (the Relay).</p>
 <p>That may happen because of NAT, Firewalls, or incompatible transports.</p>
-<p>More informations <a href="https://docs.libp2p.io/concepts/circuit-relay/">here</a>.</p>
+<p>More informations <a href="https://libp2p.io/docs/circuit-relay/">here</a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="n">chronos</span><span class="p">,</span><span class="w"> </span><span class="n">stew</span><span class="o">/</span><span class="n">byteutils</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">import</span><span class="w"> </span><span class="n">libp2p</span><span class="p">,</span><span class="w"> </span><span class="n">libp2p</span><span class="o">/</span><span class="n">protocols</span><span class="o">/</span><span class="n">connectivity</span><span class="o">/</span><span class="n">relay</span><span class="o">/[</span><span class="n">relay</span><span class="p">,</span><span class="w"> </span><span class="n">client</span><span class="o">]</span>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
 <a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="c"># Helper to create a circuit relay node</span>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="k">proc</span><span class="w"> </span><span class="nf">createCircuitRelaySwitch</span><span class="p">(</span><span class="n">r</span><span class="p">:</span><span class="w"> </span><span class="n">Relay</span><span class="p">):</span><span class="w"> </span><span class="n">Switch</span><span class="w"> </span><span class="o">=</span>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">  </span><span class="n">SwitchBuilder</span>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">  </span><span class="p">.</span><span class="n">new</span><span class="p">()</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">  </span><span class="p">.</span><span class="n">withRng</span><span class="p">(</span><span class="n">newRng</span><span class="p">())</span>
-<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">  </span><span class="p">.</span><span class="n">withAddresses</span><span class="p">(</span><span class="o">@[</span><span class="n">MultiAddress</span><span class="p">.</span><span class="n">init</span><span class="p">(</span><span class="s">&quot;/ip4/0.0.0.0/tcp/0&quot;</span><span class="p">).</span><span class="n">tryGet</span><span class="p">()</span><span class="o">]</span><span class="p">)</span>
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">  </span><span class="p">.</span><span class="n">withTcpTransport</span><span class="p">()</span>
-<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">  </span><span class="p">.</span><span class="n">withMplex</span><span class="p">()</span>
-<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">  </span><span class="p">.</span><span class="n">withNoise</span><span class="p">()</span>
-<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">  </span><span class="p">.</span><span class="n">withCircuitRelay</span><span class="p">(</span><span class="n">r</span><span class="p">)</span>
-<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">  </span><span class="p">.</span><span class="n">build</span><span class="p">()</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">    </span><span class="p">.</span><span class="n">new</span><span class="p">()</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">    </span><span class="p">.</span><span class="n">withRng</span><span class="p">(</span><span class="n">newRng</span><span class="p">())</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">    </span><span class="p">.</span><span class="n">withAddresses</span><span class="p">(</span><span class="o">@[</span><span class="n">MultiAddress</span><span class="p">.</span><span class="n">init</span><span class="p">(</span><span class="s">"/ip4/0.0.0.0/tcp/0"</span><span class="p">).</span><span class="n">tryGet</span><span class="p">()</span><span class="o">]</span><span class="p">)</span>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">    </span><span class="p">.</span><span class="n">withTcpTransport</span><span class="p">()</span>
+<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">    </span><span class="p">.</span><span class="n">withMplex</span><span class="p">()</span>
+<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">    </span><span class="p">.</span><span class="n">withNoise</span><span class="p">()</span>
+<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">    </span><span class="p">.</span><span class="n">withCircuitRelay</span><span class="p">(</span><span class="n">r</span><span class="p">)</span>
+<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">    </span><span class="p">.</span><span class="n">build</span><span class="p">()</span>
 <a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>
 <a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a><span class="k">proc</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span><span class="w"> </span><span class="sx">{.async.}</span><span class="w"> </span><span class="o">=</span>
 <a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a><span class="w">  </span><span class="c"># Create a custom protocol</span>
-<a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a><span class="w">  </span><span class="k">let</span><span class="w"> </span><span class="n">customProtoCodec</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">&quot;/test&quot;</span>
+<a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a><span class="w">  </span><span class="k">let</span><span class="w"> </span><span class="n">customProtoCodec</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ProtoCodec</span><span class="p">(</span><span class="s">"/test"</span><span class="p">)</span>
 <a id="__codelineno-1-19" name="__codelineno-1-19" href="#__codelineno-1-19"></a><span class="w">  </span><span class="kd">var</span><span class="w"> </span><span class="n">proto</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">new</span><span class="w"> </span><span class="n">LPProtocol</span>
 <a id="__codelineno-1-20" name="__codelineno-1-20" href="#__codelineno-1-20"></a><span class="w">  </span><span class="n">proto</span><span class="p">.</span><span class="n">codec</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">customProtoCodec</span>
 <a id="__codelineno-1-21" name="__codelineno-1-21" href="#__codelineno-1-21"></a><span class="w">  </span><span class="n">proto</span><span class="p">.</span><span class="n">handler</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">proc</span><span class="p">(</span>
-<a id="__codelineno-1-22" name="__codelineno-1-22" href="#__codelineno-1-22"></a><span class="w">      </span><span class="n">conn</span><span class="p">:</span><span class="w"> </span><span class="n">Connection</span><span class="p">,</span><span class="w"> </span><span class="n">proto</span><span class="p">:</span><span class="w"> </span><span class="nb">string</span>
+<a id="__codelineno-1-22" name="__codelineno-1-22" href="#__codelineno-1-22"></a><span class="w">      </span><span class="n">stream</span><span class="p">:</span><span class="w"> </span><span class="n">Stream</span><span class="p">,</span><span class="w"> </span><span class="n">proto</span><span class="p">:</span><span class="w"> </span><span class="n">ProtoCodec</span>
 <a id="__codelineno-1-23" name="__codelineno-1-23" href="#__codelineno-1-23"></a><span class="w">  </span><span class="p">)</span><span class="w"> </span><span class="sx">{.async</span>:<span class="w"> </span><span class="sx">(raises</span>:<span class="w"> </span><span class="sx">[CancelledError]).} =</span>
 <a id="__codelineno-1-24" name="__codelineno-1-24" href="#__codelineno-1-24"></a><span class="sx">    try</span>:
-<a id="__codelineno-1-25" name="__codelineno-1-25" href="#__codelineno-1-25"></a><span class="w">      </span><span class="sx">var</span><span class="w"> </span><span class="sx">msg</span><span class="w"> </span><span class="sx">= string.fromBytes(await</span><span class="w"> </span><span class="sx">conn.readLp(1024))</span>
-<a id="__codelineno-1-26" name="__codelineno-1-26" href="#__codelineno-1-26"></a><span class="sx">      echo</span><span class="w"> </span><span class="sx">&quot;1</span><span class="w"> </span><span class="sx">- Dst</span><span class="w"> </span><span class="sx">Received</span>:<span class="w"> </span><span class="sx">&quot;, msg</span>
-<a id="__codelineno-1-27" name="__codelineno-1-27" href="#__codelineno-1-27"></a><span class="w">      </span><span class="sx">assert</span><span class="w"> </span><span class="sx">&quot;test1&quot; == msg</span>
-<a id="__codelineno-1-28" name="__codelineno-1-28" href="#__codelineno-1-28"></a><span class="w">      </span><span class="sx">await</span><span class="w"> </span><span class="sx">conn.writeLp(&quot;test2&quot;)</span>
-<a id="__codelineno-1-29" name="__codelineno-1-29" href="#__codelineno-1-29"></a><span class="sx">      msg</span><span class="w"> </span><span class="sx">= string.fromBytes(await</span><span class="w"> </span><span class="sx">conn.readLp(1024))</span>
-<a id="__codelineno-1-30" name="__codelineno-1-30" href="#__codelineno-1-30"></a><span class="sx">      echo</span><span class="w"> </span><span class="sx">&quot;2</span><span class="w"> </span><span class="sx">- Dst</span><span class="w"> </span><span class="sx">Received</span>:<span class="w"> </span><span class="sx">&quot;, msg</span>
-<a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a><span class="w">      </span><span class="sx">assert</span><span class="w"> </span><span class="sx">&quot;test3&quot; == msg</span>
-<a id="__codelineno-1-32" name="__codelineno-1-32" href="#__codelineno-1-32"></a><span class="w">      </span><span class="sx">await</span><span class="w"> </span><span class="sx">conn.writeLp(&quot;test4&quot;)</span>
+<a id="__codelineno-1-25" name="__codelineno-1-25" href="#__codelineno-1-25"></a><span class="w">      </span><span class="sx">var</span><span class="w"> </span><span class="sx">msg</span><span class="w"> </span><span class="sx">= string.fromBytes(await</span><span class="w"> </span><span class="sx">stream.readLp(1024))</span>
+<a id="__codelineno-1-26" name="__codelineno-1-26" href="#__codelineno-1-26"></a><span class="sx">      echo</span><span class="w"> </span><span class="sx">"1</span><span class="w"> </span><span class="sx">- Dst</span><span class="w"> </span><span class="sx">Received</span>:<span class="w"> </span><span class="sx">", msg</span>
+<a id="__codelineno-1-27" name="__codelineno-1-27" href="#__codelineno-1-27"></a><span class="w">      </span><span class="sx">assert</span><span class="w"> </span><span class="sx">"test1" == msg</span>
+<a id="__codelineno-1-28" name="__codelineno-1-28" href="#__codelineno-1-28"></a><span class="w">      </span><span class="sx">await</span><span class="w"> </span><span class="sx">stream.writeLp("test2")</span>
+<a id="__codelineno-1-29" name="__codelineno-1-29" href="#__codelineno-1-29"></a><span class="sx">      msg</span><span class="w"> </span><span class="sx">= string.fromBytes(await</span><span class="w"> </span><span class="sx">stream.readLp(1024))</span>
+<a id="__codelineno-1-30" name="__codelineno-1-30" href="#__codelineno-1-30"></a><span class="sx">      echo</span><span class="w"> </span><span class="sx">"2</span><span class="w"> </span><span class="sx">- Dst</span><span class="w"> </span><span class="sx">Received</span>:<span class="w"> </span><span class="sx">", msg</span>
+<a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a><span class="w">      </span><span class="sx">assert</span><span class="w"> </span><span class="sx">"test3" == msg</span>
+<a id="__codelineno-1-32" name="__codelineno-1-32" href="#__codelineno-1-32"></a><span class="w">      </span><span class="sx">await</span><span class="w"> </span><span class="sx">stream.writeLp("test4")</span>
 <a id="__codelineno-1-33" name="__codelineno-1-33" href="#__codelineno-1-33"></a><span class="sx">    except</span><span class="w"> </span><span class="sx">LPStreamError</span><span class="w"> </span><span class="sx">as</span><span class="w"> </span><span class="sx">exc</span>:
-<a id="__codelineno-1-34" name="__codelineno-1-34" href="#__codelineno-1-34"></a><span class="w">      </span><span class="sx">echo</span><span class="w"> </span><span class="sx">&quot;exception</span><span class="w"> </span><span class="sx">in</span><span class="w"> </span><span class="sx">handler&quot;, exc.msg</span>
+<a id="__codelineno-1-34" name="__codelineno-1-34" href="#__codelineno-1-34"></a><span class="w">      </span><span class="sx">echo</span><span class="w"> </span><span class="sx">"exception</span><span class="w"> </span><span class="sx">in</span><span class="w"> </span><span class="sx">handler", exc.msg</span>
 <a id="__codelineno-1-35" name="__codelineno-1-35" href="#__codelineno-1-35"></a>
 <a id="__codelineno-1-36" name="__codelineno-1-36" href="#__codelineno-1-36"></a><span class="w">  </span><span class="sx">let</span>
 <a id="__codelineno-1-37" name="__codelineno-1-37" href="#__codelineno-1-37"></a><span class="w">    </span><span class="sx">relay</span><span class="w"> </span><span class="sx">= Relay.new()</span>
@@ -607,7 +663,7 @@ directly, but can reach it through another node (the Relay).</p>
 <a id="__codelineno-1-55" name="__codelineno-1-55" href="#__codelineno-1-55"></a><span class="w">    </span><span class="sx"># Create</span><span class="w"> </span><span class="sx">a</span><span class="w"> </span><span class="sx">relay</span><span class="w"> </span><span class="sx">address</span><span class="w"> </span><span class="sx">to</span><span class="w"> </span><span class="sx">swDst</span><span class="w"> </span><span class="sx">using</span><span class="w"> </span><span class="sx">swRel</span><span class="w"> </span><span class="sx">as</span><span class="w"> </span><span class="sx">the</span><span class="w"> </span><span class="sx">relay</span>
 <a id="__codelineno-1-56" name="__codelineno-1-56" href="#__codelineno-1-56"></a><span class="w">    </span><span class="sx">addrs</span><span class="w"> </span><span class="sx">= MultiAddress</span>
 <a id="__codelineno-1-57" name="__codelineno-1-57" href="#__codelineno-1-57"></a><span class="w">      </span><span class="sx">.init(</span>
-<a id="__codelineno-1-58" name="__codelineno-1-58" href="#__codelineno-1-58"></a><span class="sx">        $swRel.peerInfo.addrs[0] &amp; &quot;/p2p/&quot; &amp; $swRel.peerInfo.peerId</span><span class="w"> </span><span class="sx">&amp; &quot;/p2p-circuit&quot;</span>
+<a id="__codelineno-1-58" name="__codelineno-1-58" href="#__codelineno-1-58"></a><span class="sx">        $swRel.peerInfo.addrs[0] &amp; "/p2p/" &amp; $swRel.peerInfo.peerId</span><span class="w"> </span><span class="sx">&amp; "/p2p-circuit"</span>
 <a id="__codelineno-1-59" name="__codelineno-1-59" href="#__codelineno-1-59"></a><span class="sx">      )</span>
 <a id="__codelineno-1-60" name="__codelineno-1-60" href="#__codelineno-1-60"></a><span class="sx">      .get()</span>
 <a id="__codelineno-1-61" name="__codelineno-1-61" href="#__codelineno-1-61"></a>
@@ -618,16 +674,16 @@ directly, but can reach it through another node (the Relay).</p>
 <a id="__codelineno-1-66" name="__codelineno-1-66" href="#__codelineno-1-66"></a><span class="sx">  let</span><span class="w"> </span><span class="sx">rsvp</span><span class="w"> </span><span class="sx">= await</span><span class="w"> </span><span class="sx">clDst.reserve(swRel.peerInfo.peerId</span>,<span class="w"> </span><span class="sx">swRel.peerInfo.addrs)</span>
 <a id="__codelineno-1-67" name="__codelineno-1-67" href="#__codelineno-1-67"></a>
 <a id="__codelineno-1-68" name="__codelineno-1-68" href="#__codelineno-1-68"></a><span class="sx">  # Src</span><span class="w"> </span><span class="sx">dial</span><span class="w"> </span><span class="sx">Dst</span><span class="w"> </span><span class="sx">using</span><span class="w"> </span><span class="sx">the</span><span class="w"> </span><span class="sx">relay</span>
-<a id="__codelineno-1-69" name="__codelineno-1-69" href="#__codelineno-1-69"></a><span class="w">  </span><span class="sx">let</span><span class="w"> </span><span class="sx">conn</span><span class="w"> </span><span class="sx">= await</span><span class="w"> </span><span class="sx">swSrc.dial(swDst.peerInfo.peerId</span>,<span class="w"> </span><span class="sx">@[addrs], customProtoCodec)</span>
+<a id="__codelineno-1-69" name="__codelineno-1-69" href="#__codelineno-1-69"></a><span class="w">  </span><span class="sx">let</span><span class="w"> </span><span class="sx">stream</span><span class="w"> </span><span class="sx">= await</span><span class="w"> </span><span class="sx">swSrc.dial(swDst.peerInfo.peerId</span>,<span class="w"> </span><span class="sx">@[addrs], customProtoCodec)</span>
 <a id="__codelineno-1-70" name="__codelineno-1-70" href="#__codelineno-1-70"></a>
-<a id="__codelineno-1-71" name="__codelineno-1-71" href="#__codelineno-1-71"></a><span class="sx">  await</span><span class="w"> </span><span class="sx">conn.writeLp(&quot;test1&quot;)</span>
-<a id="__codelineno-1-72" name="__codelineno-1-72" href="#__codelineno-1-72"></a><span class="sx">  var</span><span class="w"> </span><span class="sx">msg</span><span class="w"> </span><span class="sx">= string.fromBytes(await</span><span class="w"> </span><span class="sx">conn.readLp(1024))</span>
-<a id="__codelineno-1-73" name="__codelineno-1-73" href="#__codelineno-1-73"></a><span class="sx">  echo</span><span class="w"> </span><span class="sx">&quot;1</span><span class="w"> </span><span class="sx">- Src</span><span class="w"> </span><span class="sx">Received</span>:<span class="w"> </span><span class="sx">&quot;, msg</span>
-<a id="__codelineno-1-74" name="__codelineno-1-74" href="#__codelineno-1-74"></a><span class="w">  </span><span class="sx">assert</span><span class="w"> </span><span class="sx">&quot;test2&quot; == msg</span>
-<a id="__codelineno-1-75" name="__codelineno-1-75" href="#__codelineno-1-75"></a><span class="w">  </span><span class="sx">await</span><span class="w"> </span><span class="sx">conn.writeLp(&quot;test3&quot;)</span>
-<a id="__codelineno-1-76" name="__codelineno-1-76" href="#__codelineno-1-76"></a><span class="sx">  msg</span><span class="w"> </span><span class="sx">= string.fromBytes(await</span><span class="w"> </span><span class="sx">conn.readLp(1024))</span>
-<a id="__codelineno-1-77" name="__codelineno-1-77" href="#__codelineno-1-77"></a><span class="sx">  echo</span><span class="w"> </span><span class="sx">&quot;2</span><span class="w"> </span><span class="sx">- Src</span><span class="w"> </span><span class="sx">Received</span>:<span class="w"> </span><span class="sx">&quot;, msg</span>
-<a id="__codelineno-1-78" name="__codelineno-1-78" href="#__codelineno-1-78"></a><span class="w">  </span><span class="sx">assert</span><span class="w"> </span><span class="sx">&quot;test4&quot; == msg</span>
+<a id="__codelineno-1-71" name="__codelineno-1-71" href="#__codelineno-1-71"></a><span class="sx">  await</span><span class="w"> </span><span class="sx">stream.writeLp("test1")</span>
+<a id="__codelineno-1-72" name="__codelineno-1-72" href="#__codelineno-1-72"></a><span class="sx">  var</span><span class="w"> </span><span class="sx">msg</span><span class="w"> </span><span class="sx">= string.fromBytes(await</span><span class="w"> </span><span class="sx">stream.readLp(1024))</span>
+<a id="__codelineno-1-73" name="__codelineno-1-73" href="#__codelineno-1-73"></a><span class="sx">  echo</span><span class="w"> </span><span class="sx">"1</span><span class="w"> </span><span class="sx">- Src</span><span class="w"> </span><span class="sx">Received</span>:<span class="w"> </span><span class="sx">", msg</span>
+<a id="__codelineno-1-74" name="__codelineno-1-74" href="#__codelineno-1-74"></a><span class="w">  </span><span class="sx">assert</span><span class="w"> </span><span class="sx">"test2" == msg</span>
+<a id="__codelineno-1-75" name="__codelineno-1-75" href="#__codelineno-1-75"></a><span class="w">  </span><span class="sx">await</span><span class="w"> </span><span class="sx">stream.writeLp("test3")</span>
+<a id="__codelineno-1-76" name="__codelineno-1-76" href="#__codelineno-1-76"></a><span class="sx">  msg</span><span class="w"> </span><span class="sx">= string.fromBytes(await</span><span class="w"> </span><span class="sx">stream.readLp(1024))</span>
+<a id="__codelineno-1-77" name="__codelineno-1-77" href="#__codelineno-1-77"></a><span class="sx">  echo</span><span class="w"> </span><span class="sx">"2</span><span class="w"> </span><span class="sx">- Src</span><span class="w"> </span><span class="sx">Received</span>:<span class="w"> </span><span class="sx">", msg</span>
+<a id="__codelineno-1-78" name="__codelineno-1-78" href="#__codelineno-1-78"></a><span class="w">  </span><span class="sx">assert</span><span class="w"> </span><span class="sx">"test4" == msg</span>
 <a id="__codelineno-1-79" name="__codelineno-1-79" href="#__codelineno-1-79"></a>
 <a id="__codelineno-1-80" name="__codelineno-1-80" href="#__codelineno-1-80"></a><span class="w">  </span><span class="sx">await</span><span class="w"> </span><span class="sx">relay.stop()</span>
 <a id="__codelineno-1-81" name="__codelineno-1-81" href="#__codelineno-1-81"></a><span class="sx">  await</span><span class="w"> </span><span class="sx">allFutures(swSrc.stop(), swDst.stop(), swRel.stop())</span>
@@ -683,10 +739,10 @@ directly, but can reach it through another node (the Relay).</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.instant", "search.highlight"], "search": "../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.instant", "search.highlight"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
-      <script src="../assets/javascripts/bundle.79ae519e.min.js"></script>
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>

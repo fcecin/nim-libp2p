@@ -22,7 +22,7 @@
 ## ```
 ##
 ## ## A simple ping application
-## We'll start by creating a simple application, which is starting two libp2p [switch](https://docs.libp2p.io/concepts/stream-multiplexing/#switch-swarm), and pinging each other using the [Ping](https://docs.libp2p.io/concepts/protocols/#ping) protocol.
+## We'll start by creating a simple application, which is starting two libp2p [switch](https://libp2p.io/docs/switch/), and pinging each other using the [Ping](https://libp2p.io/docs/protocols/#ping) protocol.
 ##
 ## !!! tips ""
 ##     You can find the source of this tutorial (and other tutorials) in the [libp2p/examples](https://github.com/status-im/nim-libp2p/tree/master/examples) folder!
@@ -36,7 +36,7 @@ import libp2p/protocols/ping
 ## [chronos](https://github.com/status-im/nim-chronos) the asynchronous framework used by `nim-libp2p`
 ##
 ## Next, we'll create a helper procedure to create our switches. A switch needs a bit of configuration, and it will be easier to do this configuration only once:
-proc createSwitch(ma: MultiAddress, rng: ref HmacDrbgContext): Switch =
+proc createSwitch(ma: MultiAddress, rng: Rng): Switch =
   var switch = SwitchBuilder
     .new()
     .withRng(rng)
@@ -53,7 +53,7 @@ proc createSwitch(ma: MultiAddress, rng: ref HmacDrbgContext): Switch =
 
   return switch
 
-## This will create a switch using [Mplex](https://docs.libp2p.io/concepts/stream-multiplexing/) as a multiplexer, Noise to secure the communication, and TCP as an underlying transport.
+## This will create a switch using [Mplex](https://libp2p.io/docs/multiplexing-overview/) as a multiplexer, Noise to secure the communication, and TCP as an underlying transport.
 ##
 ## You can of course tweak this, to use a different or multiple transport, or tweak the configuration of Mplex and Noise, but this is some sane defaults that we'll use going forward.
 ##
@@ -84,14 +84,14 @@ proc main() {.async.} =
   ## We can find out which port was attributed, and the resulting local addresses, by using `switch1.peerInfo.addrs`.
   ##
   ## We'll **dial** the first switch from the second one, by specifying its **Peer ID**, its **MultiAddress** and the **`Ping` protocol codec**:
-  let conn =
+  let stream =
     await switch2.dial(switch1.peerInfo.peerId, switch1.peerInfo.addrs, PingCodec)
-  ## We now have a `Ping` connection setup between the second and the first switch, we can use it to actually ping the node:
+  ## We now have a `Ping` stream setup between the second and the first switch, we can use it to actually ping the node:
   # ping the other node and echo the ping duration
-  echo "ping: ", await pingProtocol.ping(conn)
+  echo "ping: ", await pingProtocol.ping(stream)
 
-  # We must close the connection ourselves when we're done with it
-  await conn.close()
+  # We must close the stream ourselves when we're done with it
+  await stream.close()
   ## And that's it! Just a little bit of cleanup: shutting down the switches, waiting for them to stop, and we'll call our `main` procedure:
   await allFutures(switch1.stop(), switch2.stop())
     # close connections and shutdown all transports

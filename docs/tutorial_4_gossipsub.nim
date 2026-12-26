@@ -9,60 +9,44 @@
 ## privacy and attack resistance.
 ##
 ## You'll find a good explanation of how GossipSub works
-## [here.](https://docs.libp2p.io/concepts/publish-subscribe/) There are a lot
+## [here.](https://libp2p.io/docs/pubsub/) There are a lot
 ## of parameters you can tweak to adjust how GossipSub behaves but here we'll
 ## use the sane defaults shipped with libp2p.
 ##
 ## We'll start by creating our metric structure like previously
 
-import chronos
-import results
+import chronos, results
+import protobuf_serialization, protobuf_serialization/pkg/results
 
 import libp2p
 import libp2p/protocols/pubsub/rpc/messages
 
 type
-  Metric = object
-    name: string
-    value: float
+  Metric {.proto2.} = object
+    name {.fieldNumber: 1.}: Opt[string]
+    value {.fieldNumber: 2.}: Opt[float]
 
-  MetricList = object
-    hostname: string
-    metrics: seq[Metric]
+  MetricList {.proto2.} = object
+    metrics {.fieldNumber: 1.}: seq[Metric]
+    hostname {.fieldNumber: 2.}: Opt[string]
 
 {.push raises: [].}
 
-proc encode(m: Metric): ProtoBuffer =
-  result = initProtoBuffer()
-  result.write(1, m.name)
-  result.write(2, m.value)
-  result.finish()
+proc encode(m: MetricList): seq[byte] =
+  Protobuf.encode(m)
 
-proc decode(_: type Metric, buf: seq[byte]): Result[Metric, ProtoError] =
-  var res: Metric
-  let pb = initProtoBuffer(buf)
-  discard ?pb.getField(1, res.name)
-  discard ?pb.getField(2, res.value)
-  ok(res)
+func validate(m: MetricList): Result[void, string] =
+  if m.hostname.isNone:
+    return err("invalid MetricList: hostname must be set")
+  ok()
 
-proc encode(m: MetricList): ProtoBuffer =
-  result = initProtoBuffer()
-  for metric in m.metrics:
-    result.write(1, metric.encode())
-  result.write(2, m.hostname)
-  result.finish()
-
-proc decode(_: type MetricList, buf: seq[byte]): Result[MetricList, ProtoError] =
-  var
-    res: MetricList
-    metrics: seq[seq[byte]]
-  let pb = initProtoBuffer(buf)
-  discard ?pb.getRepeatedField(1, metrics)
-
-  for metric in metrics:
-    res.metrics &= ?Metric.decode(metric)
-  ?pb.getRequiredField(2, res.hostname)
-  ok(res)
+proc decode(_: type MetricList, buf: seq[byte]): Result[MetricList, string] =
+  try:
+    let metricList = Protobuf.decode(buf, MetricList)
+    ?metricList.validate()
+    ok(metricList)
+  except SerializationError as exc:
+    err("failed to decode MetricList from protobuf bytes: " & exc.msg)
 
 ## This is exactly like the previous structure, except that we added
 ## a `hostname` to distinguish where the metric is coming from.
@@ -72,7 +56,7 @@ proc decode(_: type MetricList, buf: seq[byte]): Result[MetricList, ProtoError] 
 
 type Node = tuple[switch: Switch, gossip: GossipSub, hostname: string]
 
-proc oneNode(node: Node, rng: ref HmacDrbgContext) {.async.} =
+proc oneNode(node: Node, rng: Rng) {.async.} =
   # This procedure will handle one of the node of the network
   node.gossip.addValidator(
     ["metrics"],
@@ -103,15 +87,28 @@ proc oneNode(node: Node, rng: ref HmacDrbgContext) {.async.} =
   # Create random metrics 10 times and broadcast them
   for _ in 0 ..< 10:
     await sleepAsync(500.milliseconds)
-    var metricList = MetricList(hostname: node.hostname)
-    let metricCount = rng[].generate(uint32) mod 4
+    var metricList = MetricList(hostname: Opt.some(node.hostname))
+    let metricCount = rng.generate(uint32) mod 4
     for i in 0 ..< metricCount + 1:
       metricList.metrics.add(
-        Metric(name: "metric_" & $i, value: float(rng[].generate(uint16)) / 1000.0)
+        Metric(
+          name: Opt.some("metric_" & $i),
+          value: Opt.some(float(rng.generate(uint16)) / 1000.0),
+        )
       )
 
-    discard await node.gossip.publish("metrics", encode(metricList).buffer)
+    discard await node.gossip.publish("metrics", encode(metricList))
   await node.switch.stop()
+
+proc createSwitch(rng: Rng): Switch {.raises: [LPError].} =
+  return SwitchBuilder
+    .new()
+    .withRng(rng)
+    .withAddress(MultiAddress.init("/ip4/0.0.0.0/tcp/0").tryGet())
+    .withTcpTransport()
+    .withMplex()
+    .withNoise()
+    .build()
 
 ## For our main procedure, we'll create a few nodes, and connect them together.
 ## Note that they are not all interconnected, but GossipSub will take care of
@@ -122,8 +119,8 @@ proc main() {.async.} =
 
   for hostname in ["John", "Walter", "David", "Thuy", "Amy"]:
     let
-      switch = newStandardSwitch(rng = rng)
-      gossip = GossipSub.init(switch = switch, triggerSelf = true)
+      switch = createSwitch(rng)
+      gossip = GossipSub.init(switch = switch, triggerSelf = true, rng = rng)
     switch.mount(gossip)
     await switch.start()
 
@@ -159,8 +156,8 @@ waitFor(main())
 ## This is John receiving & logging everyone's metrics.
 ##
 ## ## Going further
-## Building efficient & safe GossipSub networks is a tricky subject. By tweaking the [gossip params](https://vacp2p.github.io/nim-libp2p/master/libp2p/protocols/pubsub/gossipsub/types.html#GossipSubParams)
-## and [topic params](https://vacp2p.github.io/nim-libp2p/master/libp2p/protocols/pubsub/gossipsub/types.html#TopicParams),
+## Building efficient & safe GossipSub networks is a tricky subject. By tweaking the [gossip params](https://iftech.github.io/nim-libp2p/master/libp2p/protocols/pubsub/gossipsub/types.html#GossipSubParams)
+## and [topic params](https://iftech.github.io/nim-libp2p/master/libp2p/protocols/pubsub/gossipsub/types.html#TopicParams),
 ## you can achieve very different properties.
 ##
 ## Also see reports for [GossipSub v1.1](https://gateway.ipfs.io/ipfs/QmRAFP5DBnvNjdYSbWhEhVRJJDFCLpPyvew5GwCCB4VxM4)
