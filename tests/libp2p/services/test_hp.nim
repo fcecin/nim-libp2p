@@ -1045,6 +1045,7 @@ suite "Hole Punching":
       mayClose = false
       checks = 0
     let
+      checked = newAsyncEvent()
       keys = orderedKeys()
       net = await RelayNetwork.start(Opt.some(keys[1]), Opt.some(keys[0]))
       hp = HPService.new(
@@ -1052,14 +1053,14 @@ suite "Hole Punching":
           allowPrivateAddrs: true,
           shouldCloseRelay: proc(conn: RawConn): bool =
             checks.inc()
+            checked.fire()
             mayClose,
         )
       )
     defer:
       await net.stop(hp)
     await net.startUpgrade(hp)
-    checkUntilTimeout:
-      checks >= 1
+    await checked.wait()
 
     check await hp.refusesPunch(net.public.peerId)
     mayClose = true
