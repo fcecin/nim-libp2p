@@ -387,8 +387,9 @@ suite "Circuit Relay V2":
       rv2.rsvp[holder] = now().utc - 1.seconds
 
       check rv2.hasReservation(holder)
-      checkUntilTimeout:
-        not rv2.hasReservation(holder)
+      # No event signals reservation cleanup, so wait for the next heartbeat.
+      await sleepAsync(rv2.heartbeatSleepTime.seconds + 500.millis) #nolint
+      check not rv2.hasReservation(holder)
 
     asyncTest "Connect to a circuit address without a destination peer id fails":
       let circuit = MultiAddress
