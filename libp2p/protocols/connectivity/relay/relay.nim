@@ -104,6 +104,12 @@ proc isRelayed*(stream: Stream): bool =
     wrappedConn = wrappedConn.getWrapped()
   return false
 
+func hasReservation*(r: Relay, peerId: PeerId): bool =
+  ## Returns `true` if `peerId` has a v2 reservation on this relay.
+  ## The relay uses the same condition for connect requests to `peerId`.
+  ## An expired reservation stays active until the next cleanup (`heartbeatSleepTime`).
+  peerId in r.rsvp
+
 proc handleReserve(
     r: Relay, stream: Stream
 ) {.async: (raises: [CancelledError, LPStreamError]).} =
