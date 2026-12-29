@@ -768,9 +768,10 @@ suite "Hole Punching":
 
     await hp.start(net.private)
     await net.connectOverRelay()
-    checkUntilTimeout:
-      net.openConns() == (relayed: 0, direct: 1)
+    await log.waitAttempts(1)
+    await hp.waitUpgrades()
     check:
+      net.openConns() == (relayed: 0, direct: 1)
       Moment.now() - log.lastEnd >= closeGrace
       hp.config.relayCloseGrace == closeGrace
       HPService.new().config.relayCloseGrace == 2.seconds
