@@ -908,12 +908,16 @@ suite "Hole Punching":
     let
       net = await RelayNetwork.start()
       hp = HPService.new(config = HPServiceConfig(allowPrivateAddrs: true))
+      bothIdentified = newAsyncEvent()
     defer:
       await net.stop(hp)
     var identified, disconnected = 0
     net.private.connManager.addPeerEventHandler(
       proc(peerId: PeerId, event: PeerEvent) {.async: (raises: [CancelledError]).} =
-        identified.inc(),
+        identified.inc()
+        if identified == 2:
+          bothIdentified.fire()
+      ,
       PeerEventKind.Identified,
     )
     net.private.connManager.addConnEventHandler(
@@ -924,8 +928,7 @@ suite "Hole Punching":
     let dials = net.private.stubDials(plain = DialBehavior.Hold)
     await net.startUpgrade(hp)
     await net.connectOverRelay()
-    checkUntilTimeout:
-      identified == 2
+    await bothIdentified.wait()
     check dials.dialed.len == 1
 
     let conns = net.private.connManager.getConnections(net.public.peerId).get()
