@@ -604,6 +604,7 @@ suite "Autorelay":
 
   asyncTest "a relay that stops its hop server loses only its own reservation":
     privateAccess(AutoRelayService)
+    privateAccess(Switch)
     let
       stoppedHop = Relay.new()
       rel1 = createSwitch(stoppedHop, identifyPusher = true)
@@ -639,10 +640,14 @@ suite "Autorelay":
     updates.setLen(0)
 
     await rel1.stopHop(stoppedHop)
-    checkUntilTimeout:
+    while updates.len < 1:
+      updated.clear()
+      await updated.wait()
+    if not switchClient.addressRefreshFut.isNil():
+      await switchClient.addressRefreshFut
+    check:
       autorelay.getAddresses() == relay2MAs
       relay1MAs.allIt(it notin switchClient.peerAddrs)
-    check:
       switchClient.isConnected(rel1)
       rel1.peerId notin autorelay.relayPeers
       autorelay.relayPeers[rel2.peerId] == healthyReservation
