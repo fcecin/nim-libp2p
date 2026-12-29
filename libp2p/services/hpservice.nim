@@ -307,7 +307,8 @@ proc closeRelayConns(
     self: HPService, switch: Switch, peerId: PeerId
 ) {.async: (raises: [CancelledError]).} =
   ## Closes the relayed connections to `peerId`, but only while a direct one is open.
-  await sleepAsync(self.config.relayCloseGrace)
+  # Keep the relayed connection open for the configured grace window.
+  await sleepAsync(self.config.relayCloseGrace) #nolint
   let deadline = Moment.now() + self.config.relayCloseTimeout
   while switch.hasDirectConnection(peerId):
     let relayed = switch.connManager.getConnections(peerId).valueOr(@[]).filterIt(
