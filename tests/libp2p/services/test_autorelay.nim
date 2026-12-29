@@ -436,9 +436,13 @@ suite "Autorelay":
 
   asyncTest "a connected peer that starts its hop server gives a reservation":
     privateAccess(AutoRelayService)
+    let reserved = newFuture[seq[MultiAddress]]()
+    proc onReservation(addresses: seq[MultiAddress]) =
+      reserved.completeOnce(addresses)
+
     switchRelay = createSwitch(nil, identifyPusher = true)
     relayClient = RelayClient.new()
-    autorelay = AutoRelayService.new(1, relayClient, nil, rng())
+    autorelay = AutoRelayService.new(1, relayClient, onReservation, rng())
     switchClient = createSwitch(relayClient, identifyPusher = true)
     await allFutures(startAutorelaySwitch(switchClient, autorelay), switchRelay.start())
     defer:
@@ -453,7 +457,8 @@ suite "Autorelay":
 
     discard await switchRelay.startHop()
     let relayMAs = buildRelayMA(switchRelay, switchClient)
-    checkUntilTimeout:
+    check:
+      (await reserved) == relayMAs
       autorelay.getAddresses() == relayMAs
       relayMAs.allIt(it in switchClient.peerAddrs)
 
