@@ -834,12 +834,14 @@ suite "Hole Punching":
       mayClose = false
       checks = 0
     let
+      checked = newAsyncEvent()
       net = await RelayNetwork.start()
       hp = HPService.new(
         config = HPServiceConfig(
           allowPrivateAddrs: true,
           shouldCloseRelay: proc(conn: RawConn): bool =
             checks.inc()
+            checked.fire()
             mayClose,
         )
       )
@@ -847,8 +849,7 @@ suite "Hole Punching":
       await net.stop(hp)
 
     await net.startUpgrade(hp)
-    checkUntilTimeout:
-      checks >= 1
+    await checked.wait()
     let conns = net.private.connManager.getConnections(net.public.peerId).get()
     for conn in conns.mapIt(it.connection).filterIt(not it.isRelayed()):
       await conn.close()
