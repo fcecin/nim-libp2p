@@ -716,16 +716,21 @@ suite "Autorelay":
 
   asyncTest "a deleted ProtoBook entry keeps the reservation":
     privateAccess(AutoRelayService)
+    let reserved = newFuture[seq[MultiAddress]]()
+    proc onReservation(addresses: seq[MultiAddress]) =
+      reserved.completeOnce(addresses)
+
     switchRelay = createSwitch(Relay.new())
     relayClient = RelayClient.new()
-    autorelay = AutoRelayService.new(1, relayClient, nil, rng())
+    autorelay = AutoRelayService.new(1, relayClient, onReservation, rng())
     switchClient = createSwitch(relayClient)
     await allFutures(startAutorelaySwitch(switchClient, autorelay), switchRelay.start())
     defer:
       await allFutures(stopAutorelaySwitch(switchClient, autorelay), switchRelay.stop())
     await switchClient.connect(switchRelay)
     let relayMAs = buildRelayMA(switchRelay, switchClient)
-    checkUntilTimeout:
+    check:
+      (await reserved) == relayMAs
       autorelay.getAddresses() == relayMAs
     let reservation = autorelay.relayPeers[switchRelay.peerId]
 
