@@ -920,9 +920,11 @@ suite "Hole Punching":
       ,
       PeerEventKind.Identified,
     )
+    let oneDisconnected = newAsyncEvent()
     net.private.connManager.addConnEventHandler(
       proc(peerId: PeerId, event: ConnEvent) {.async: (raises: [CancelledError]).} =
-        disconnected.inc(),
+        disconnected.inc()
+        oneDisconnected.fire(),
       ConnEventKind.Disconnected,
     )
     let dials = net.private.stubDials(plain = DialBehavior.Hold)
@@ -933,9 +935,9 @@ suite "Hole Punching":
 
     let conns = net.private.connManager.getConnections(net.public.peerId).get()
     await conns[0].connection.close()
-    checkUntilTimeout:
-      disconnected == 1
+    await oneDisconnected.wait()
     check:
+      disconnected == 1
       hp.upgrades.len == 1
       net.openConns() == (relayed: 1, direct: 0)
 
