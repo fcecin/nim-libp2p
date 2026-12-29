@@ -562,8 +562,7 @@ suite "Quic transport":
     check not stopFut.finished()
 
     # A `stop` that waits for `conn` does not end, and a cancel does not end it.
-    checkUntilTimeout:
-      stopFut.finished()
+    await stopFut
     check:
       openUdpSockets() == openSockets
       conn.closed
