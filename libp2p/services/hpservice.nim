@@ -325,7 +325,8 @@ proc closeRelayConns(
     let closable =
       relayed.filterIt(mustClose or self.config.shouldCloseRelay(it.connection))
     if closable.len == 0:
-      await sleepAsync(RelayCloseCheckInterval)
+      # Re-evaluate the caller's synchronous shouldCloseRelay predicate periodically.
+      await sleepAsync(RelayCloseCheckInterval) #nolint
       continue
     # One at a time, because the direct connection can end during a close.
     debug "Closing relayed connection after direct upgrade",
