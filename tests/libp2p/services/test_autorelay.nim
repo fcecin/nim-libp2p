@@ -595,8 +595,7 @@ suite "Autorelay":
     let reservation = autorelay.relayPeers[switchRelay.peerId]
 
     check switchClient.peerStore[ProtoBook].del(switchRelay.peerId)
-    # A cancelled reservation ends in this time.
-    await sleepAsync(50.milliseconds)
+    await yieldTurn()
     check:
       not reservation.finished()
       autorelay.getAddresses() == relayMAs
