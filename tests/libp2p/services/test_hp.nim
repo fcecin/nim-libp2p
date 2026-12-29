@@ -854,9 +854,10 @@ suite "Hole Punching":
     for conn in conns.mapIt(it.connection).filterIt(not it.isRelayed()):
       await conn.close()
     mayClose = true
-    checkUntilTimeout:
+    await hp.waitUpgrades()
+    check:
       hp.upgrades.len == 0
-    check net.openConns() == (relayed: 1, direct: 0)
+      net.openConns() == (relayed: 1, direct: 0)
 
   asyncTest "peer that dialed over the relay starts no upgrade":
     let
