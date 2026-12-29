@@ -75,6 +75,15 @@ proc stopHop(switch: Switch, relay: Relay) {.async.} =
   check switch.unmount(relay)
   await relay.stop()
 
+proc yieldTurn(): Future[void] =
+  ## Schedules resumption behind any callbacks already queued on the event loop.
+  let fut = newFuture[void]("yieldTurn")
+  callSoon(
+    proc(udata: pointer) {.gcsafe.} =
+      fut.complete()
+  )
+  fut
+
 suite "Autorelay":
   asyncTeardown:
     checkTrackers()
@@ -437,9 +446,10 @@ suite "Autorelay":
 
     await switchClient.connectForPush(switchRelay)
     # The service read the `Identified` event, and it found no relay.
-    checkUntilTimeout:
+    await yieldTurn()
+    check:
       not autorelay.peerAvailable.isSet()
-    check autorelay.relayPeers.len == 0
+      autorelay.relayPeers.len == 0
 
     discard await switchRelay.startHop()
     let relayMAs = buildRelayMA(switchRelay, switchClient)
