@@ -823,9 +823,9 @@ suite "Hole Punching":
     hp.config.relayCloseTimeout = 300.millis
 
     await net.startUpgrade(hp)
-    checkUntilTimeout:
-      net.openConns() == (relayed: 0, direct: 1)
+    await hp.waitUpgrades()
     check:
+      net.openConns() == (relayed: 0, direct: 1)
       checks > 0
       Moment.now() - log.lastEnd >= hp.config.relayCloseTimeout
 
