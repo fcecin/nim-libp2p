@@ -522,8 +522,14 @@ suite "Autorelay":
       stoppedHop = Relay.new()
       rel1 = createSwitch(stoppedHop, identifyPusher = true)
       rel2 = createSwitch(nil, identifyPusher = true)
+      updated = newAsyncEvent()
+    var latest: seq[MultiAddress]
+    proc onReservation(addresses: seq[MultiAddress]) {.gcsafe, raises: [].} =
+      latest = addresses
+      updated.fire()
+
     relayClient = RelayClient.new()
-    autorelay = AutoRelayService.new(1, relayClient, nil, rng())
+    autorelay = AutoRelayService.new(1, relayClient, onReservation, rng())
     switchClient = createSwitch(relayClient, identifyPusher = true)
     await allFutures(
       startAutorelaySwitch(switchClient, autorelay), rel1.start(), rel2.start()
@@ -537,8 +543,10 @@ suite "Autorelay":
     let
       relay1MAs = buildRelayMA(rel1, switchClient)
       relay2MAs = buildRelayMA(rel2, switchClient)
-    checkUntilTimeout:
-      autorelay.getAddresses() == relay1MAs
+    while latest != relay1MAs:
+      updated.clear()
+      await updated.wait()
+    check autorelay.getAddresses() == relay1MAs
 
     # The only slot is in use, thus the second relay waits.
     discard await rel2.startHop()
