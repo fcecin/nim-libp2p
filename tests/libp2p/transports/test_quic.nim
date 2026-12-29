@@ -711,7 +711,7 @@ suite "Quic transport":
     let dialFut = client.dialEphemeral("", stallServer.address)
     await stallServer.waitContacted()
     # Start the deadline only once the handshake is in flight.
-    let deadline = sleepAsync(100.milliseconds)
+    let deadline = sleepAsync(100.milliseconds) #nolint
     expect AsyncTimeoutError:
       discard await dialFut.wait(deadline)
     check openUdpSockets() == openSockets
