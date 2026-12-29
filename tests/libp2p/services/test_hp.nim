@@ -1298,10 +1298,11 @@ suite "Hole Punching":
     check not connected.finished()
 
     await net.private.disconnect(net.public.peerId)
-    checkUntilTimeout:
+    await hp.waitUpgrades()
+    check:
       dials.held == 0
       hp.upgrades.len == 0
-    check log.attempts.len == 0
+      log.attempts.len == 0
     joins.fire()
     await allFutures(connected, stream.close())
 
