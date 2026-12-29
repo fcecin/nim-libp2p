@@ -602,10 +602,16 @@ suite "Autorelay":
 
   asyncTest "a protocol update wakes the service only for a peer that it can use":
     privateAccess(AutoRelayService)
-    let other = createSwitch(nil)
+    let
+      other = createSwitch(nil)
+      reserved = newFuture[void]()
+    proc onReservation(addresses: seq[MultiAddress]) =
+      if addresses.len > 0:
+        reserved.completeOnce()
+
     switchRelay = createSwitch(Relay.new())
     relayClient = RelayClient.new()
-    autorelay = AutoRelayService.new(2, relayClient, nil, rng())
+    autorelay = AutoRelayService.new(2, relayClient, onReservation, rng())
     switchClient = createSwitch(relayClient)
     await allFutures(
       startAutorelaySwitch(switchClient, autorelay), switchRelay.start(), other.start()
@@ -616,7 +622,9 @@ suite "Autorelay":
       )
     await switchClient.connect(switchRelay)
     await switchClient.connect(other)
-    checkUntilTimeout:
+    await reserved
+    await yieldTurn()
+    check:
       autorelay.getAddresses().len > 0
       not autorelay.peerAvailable.isSet()
 
