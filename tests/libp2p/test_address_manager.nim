@@ -1228,7 +1228,8 @@ suite "AddressManager verification":
     verifier.gate.fire()
     manager.verifier = nil
     await verifier.left.wait()
-    await sleepAsync(VerifyInterval) #nolint nothing signals that a verdict is dropped
+    # Nothing signals that a verdict is dropped.
+    await sleepAsync(VerifyInterval) #nolint
     check manager.stateOf(address) == AddrState.Confirmed
 
   asyncTest "observations become candidates when derivation is enabled":
