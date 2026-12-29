@@ -97,8 +97,8 @@ method readOnce*(
   try:
     await waitForCancellation()
   finally:
-    # The cancelled read does not end at once.
-    await noCancel sleepAsync(10.milliseconds)
+    # Delay cleanup so an unawaited cancel leaves openReads > 0.
+    await noCancel sleepAsync(10.milliseconds) #nolint
     s.openReads.dec()
 
 method write*(
