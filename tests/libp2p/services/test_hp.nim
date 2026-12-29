@@ -76,8 +76,11 @@ type AttemptLog = ref object
   attempts: seq[(HPUpgradeRole, HPUpgradeMethod, HPUpgradeOutcome)]
   peers: HashSet[PeerId]
   lastEnd: Moment
+  changed: AsyncEvent
 
 proc record(log: AttemptLog): UpgradeAttemptHandler =
+  if log.changed.isNil():
+    log.changed = newAsyncEvent()
   proc(
       peerId: PeerId,
       role: HPUpgradeRole,
@@ -87,16 +90,40 @@ proc record(log: AttemptLog): UpgradeAttemptHandler =
     log.attempts.add((role, methodKind, outcome))
     log.peers.incl(peerId)
     log.lastEnd = Moment.now()
+    log.changed.fire()
+
+proc waitAttempts(log: AttemptLog, count: int) {.async.} =
+  while log.attempts.len < count:
+    log.changed.clear()
+    await log.changed.wait()
 
 proc startUpgrade(net: RelayNetwork, hp: HPService) {.async.} =
   ## Starts `hp` on `net.private`, and gives it a relayed peer to upgrade.
   hp.config.relayCloseGrace = ZeroDuration
   await hp.start(net.private)
+  let identified = newAsyncEvent()
+  proc onIdentified(
+      peerId: PeerId, event: PeerEvent
+  ) {.async: (raises: [CancelledError]).} =
+    if peerId == net.public.peerId:
+      identified.fire()
+
+  net.private.connManager.addPeerEventHandler(onIdentified, PeerEventKind.Identified)
+  defer:
+    net.private.connManager.removePeerEventHandler(
+      onIdentified, PeerEventKind.Identified
+    )
   await net.connectOverRelay()
+  await identified.wait()
 
 proc stop(net: RelayNetwork, hp: HPService) {.async.} =
   await allFutures(hp.stop(net.private), hp.stop(net.public))
   await net.stop()
+
+proc waitUpgrades(hp: HPService) {.async.} =
+  ## Waits until all tracked upgrade and relay-close tasks of `hp` finish.
+  while hp.upgradeTasks.anyIt(not it.finished()):
+    await allFutures(hp.upgradeTasks)
 
 proc refusesPunch(hp: HPService, peerId: PeerId): Future[bool] {.async.} =
   ## A handler that accepts this silent stream would wait for `peerId` to write.
@@ -536,10 +563,9 @@ suite "Hole Punching":
       await net.stop(hp)
 
     await net.startUpgrade(hp)
-    checkUntilTimeout:
-      log.attempts.len == 2
-      hp.upgrades.len == 0
+    await hp.waitUpgrades()
     check:
+      hp.upgrades.len == 0
       log.attempts ==
         @[
           (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Skipped),
