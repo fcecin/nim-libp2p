@@ -1064,8 +1064,8 @@ suite "Hole Punching":
 
     check await hp.refusesPunch(net.public.peerId)
     mayClose = true
-    checkUntilTimeout:
-      net.openConns() == (relayed: 0, direct: 1)
+    await hp.waitUpgrades()
+    check net.openConns() == (relayed: 0, direct: 1)
 
   asyncTest "one hole punch works when both peers start one":
     let
