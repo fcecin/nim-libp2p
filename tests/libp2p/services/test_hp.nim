@@ -1216,7 +1216,8 @@ suite "Hole Punching":
     await dials.holding.wait()
 
     await net.public.disconnect(net.private.peerId)
-    checkUntilTimeout:
+    await hp.waitUpgrades()
+    check:
       dials.held == 0
       hp.upgrades.len == 0
 
