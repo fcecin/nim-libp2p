@@ -14,7 +14,16 @@ from ../../../libp2p/protocols/identify import IdentifyCodec
 import ../../../libp2p/connmanager
 import ../../../libp2p/protocols/connectivity/relay/[relay, client as relayclient]
 import ../../../libp2p/protocols/connectivity/relay/rconn
-import ../../../libp2p/[builders, dialer, muxers/muxer, peerstore, utils/future, wire]
+import
+  ../../../libp2p/[
+    builders,
+    dialer,
+    muxers/mplex/lpchannel,
+    muxers/muxer,
+    peerstore,
+    utils/future,
+    wire,
+  ]
 import ../../../libp2p/stream/[bridgestream, bufferstream]
 import ../../stubs/[dcutrstub, switchstub]
 import
@@ -1184,8 +1193,15 @@ suite "Dcutr":
     check punched.get(DcutrOutcome.Upgraded) == DcutrOutcome.Skipped
     # The streams of Identify also end.
     # A leaked stream uses all the time of this test.
-    while muxer.getStreams().len > 0:
-      await sleepAsync(5.millis)
+    while (let streams = muxer.getStreams(); streams.len > 0):
+      await allFutures(
+        streams.mapIt(
+          if it of LPChannel:
+            LPChannel(it).cleanupFut
+          else:
+            it.join()
+        )
+      )
     release.fire()
 
   asyncTest "DCUtR receiver without a target accepts a connection above the peer limit":
