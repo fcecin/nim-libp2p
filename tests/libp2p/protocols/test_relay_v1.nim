@@ -325,10 +325,12 @@ suite "Circuit Relay":
 
   asyncTest "allowStop selects the relays that can deliver a v1 connection":
     var accepted = 0
+    let acceptedEvent = newAsyncEvent()
     clDst.onNewConnection = proc(
         conn: RawConn, duration: uint32, data: uint64
     ) {.async: (raises: [CancelledError]).} =
       accepted.inc()
+      acceptedEvent.fire()
 
     # `allowStop` gets the peer ID of the relay, not that of the source.
     var allowedPeer = src.peerId
@@ -354,8 +356,8 @@ suite "Circuit Relay":
     await stream.writeLp(msg)
     rcv = Opt.some(RelayMessage.decode(await stream.readLp(1024)).get())
     rcv.checkMsg(RelayType.Status, StatusV1.Success)
-    checkUntilTimeout:
-      accepted == 1
+    await acceptedEvent.wait()
+    check accepted == 1
     await stream.close()
 
   asyncTest "A rejected v1 STOP stream ends without the EOF of the peer":
