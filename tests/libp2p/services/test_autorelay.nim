@@ -609,8 +609,10 @@ suite "Autorelay":
       rel1 = createSwitch(stoppedHop, identifyPusher = true)
       rel2 = createSwitch(Relay.new(), identifyPusher = true)
     var updates: seq[seq[MultiAddress]]
+    let updated = newAsyncEvent()
     proc onReservation(addresses: seq[MultiAddress]) =
       updates.add(addresses)
+      updated.fire()
 
     relayClient = RelayClient.new()
     autorelay = AutoRelayService.new(2, relayClient, onReservation, rng())
@@ -627,7 +629,10 @@ suite "Autorelay":
     let
       relay1MAs = buildRelayMA(rel1, switchClient)
       relay2MAs = buildRelayMA(rel2, switchClient)
-    checkUntilTimeout:
+    while updates.len < 2:
+      updated.clear()
+      await updated.wait()
+    check:
       updates.len == 2
       (relay1MAs & relay2MAs).allIt(it in switchClient.peerAddrs)
     let healthyReservation = autorelay.relayPeers[rel2.peerId]
