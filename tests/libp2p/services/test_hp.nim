@@ -1441,10 +1441,9 @@ suite "Hole Punching":
       net.private.stubDials(plain = DialBehavior.Hold, coordinated = DialBehavior.Hold)
 
     await net.startUpgrade(hp)
-    checkUntilTimeout:
-      log.attempts.len == 2
-      hp.upgrades.len == 0
+    await hp.waitUpgrades()
     check:
+      hp.upgrades.len == 0
       log.attempts ==
         @[
           (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed),
