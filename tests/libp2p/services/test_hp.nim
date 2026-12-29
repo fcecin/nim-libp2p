@@ -1278,10 +1278,18 @@ suite "Hole Punching":
       await net.stop(hp)
     let dials = net.public.stubDials(coordinated = DialBehavior.Hold)
     await hp.start(net.public)
+    let relayedOpen = newAsyncEvent()
+    net.private.connManager.addConnEventHandler(
+      proc(peerId: PeerId, event: ConnEvent) {.async: (raises: [CancelledError]).} =
+        if peerId == net.public.peerId:
+          relayedOpen.fire()
+      ,
+      ConnEventKind.Connected,
+    )
     net.public.connManager.addConnEventHandler(waitForJoins, ConnEventKind.Connected)
     let connected = net.connectOverRelay()
-    checkUntilTimeout:
-      net.openConns() == (relayed: 1, direct: 0)
+    await relayedOpen.wait()
+    check net.openConns() == (relayed: 1, direct: 0)
 
     let stream = await net.private.startPunch(net.public)
     discard await stream.receive(MsgType.Connect)
