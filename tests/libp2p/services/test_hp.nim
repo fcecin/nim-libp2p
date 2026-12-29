@@ -1255,8 +1255,8 @@ suite "Hole Punching":
           await stream.close()
 
         check hp.upgradeTasks.len == 1
-        checkUntilTimeout:
-          hp.upgradeTasks.allIt(it.finished())
+        await hp.waitUpgrades()
+        check hp.upgradeTasks.allIt(it.finished())
         check log.attempts in [
           expected, expected & @[(role, HPUpgradeMethod.Punch, HPUpgradeOutcome.Failed)]
         ]
