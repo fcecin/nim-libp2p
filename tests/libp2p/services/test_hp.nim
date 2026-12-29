@@ -639,12 +639,13 @@ suite "Hole Punching":
       await net.stop()
     net.private.stubDials()
 
+    services[1].config.relayCloseGrace = ZeroDuration
     await services[1].start(net.public)
     await net.startUpgrade(services[0])
-    checkUntilTimeout:
-      net.openConns() == (relayed: 0, direct: 1)
-      logs[1].attempts.len == 1
+    await allFutures(logs[0].waitAttempts(2), logs[1].waitAttempts(1))
+    await allFutures(services[0].waitUpgrades(), services[1].waitUpgrades())
     check:
+      net.openConns() == (relayed: 0, direct: 1)
       logs[0].attempts ==
         @[
           (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed),
