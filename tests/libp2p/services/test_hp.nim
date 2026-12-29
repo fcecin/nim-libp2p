@@ -878,6 +878,7 @@ suite "Hole Punching":
     let
       net = await RelayNetwork.start()
       log = AttemptLog()
+      bothIdentified = newAsyncEvent()
       hp = HPService.new(
         config =
           HPServiceConfig(allowPrivateAddrs: true, onUpgradeAttempt: log.record())
@@ -887,15 +888,17 @@ suite "Hole Punching":
     var identified = 0
     net.private.connManager.addPeerEventHandler(
       proc(peerId: PeerId, event: PeerEvent) {.async: (raises: [CancelledError]).} =
-        identified.inc(),
+        identified.inc()
+        if identified == 2:
+          bothIdentified.fire()
+      ,
       PeerEventKind.Identified,
     )
 
     await hp.start(net.private)
     await net.connectDirectly()
     await net.connectOverRelay()
-    checkUntilTimeout:
-      identified == 2
+    await bothIdentified.wait()
     check:
       log.attempts.len == 0
       hp.upgrades.len == 0
