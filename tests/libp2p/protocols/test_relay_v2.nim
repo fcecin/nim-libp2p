@@ -402,8 +402,7 @@ suite "Circuit Relay V2":
       client.rsvp[PeerId.random()] = now().utc + initDuration(hours = 1)
 
       await client.start()
-      checkUntilTimeout:
-        metricValue(libp2p_relay_reservations_active) == 1
+      check metricValue(libp2p_relay_reservations_active) == 1
 
       await client.stop()
       check metricValue(libp2p_relay_reservations_active) == 0
