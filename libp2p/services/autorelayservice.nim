@@ -34,6 +34,7 @@ type
     availabilityWarnings: LogRateLimit
     onIdentifiedHandler: PeerEventHandler
     onLeftHandler: PeerEventHandler
+    onProtoBookHandler: PeerBookChangeHandler
 
 proc isRunning*(self: AutoRelayService): bool =
   return self.running
@@ -93,8 +94,28 @@ proc configure(self: AutoRelayService, switch: Switch) =
     self.relayPeers.withValue(peerId, future):
       future[].cancelSoon()
 
+  proc handleProtoBookChanged(peerId: PeerId) {.gcsafe, raises: [].} =
+    ## A connected peer can start or stop its hop server at any time.
+    ## `IdentifyPush` then changes `ProtoBook` with no `Identified` or `Left` event.
+    if not self.running:
+      return
+    let protoBook = switch.peerStore[ProtoBook]
+    if peerId notin protoBook:
+      # A deleted entry does not show that the peer stopped its hop server.
+      return
+
+    if RelayV2HopCodec in protoBook[peerId]:
+      if peerId notin self.relayPeers and self.relayPeers.len < self.maxNumRelays and
+          switch.isConnected(peerId):
+        self.peerAvailable.fire()
+    else:
+      self.relayPeers.withValue(peerId, future):
+        debug "Relay stopped its hop server", relayPid = peerId
+        future[].cancelSoon()
+
   self.onIdentifiedHandler = handlePeerIdentified
   self.onLeftHandler = handlePeerLeft
+  self.onProtoBookHandler = handleProtoBookChanged
 
 proc manageBackedOff(
     self: AutoRelayService, pid: PeerId
@@ -179,6 +200,7 @@ method start*(
   self.configure(switch)
   switch.addPeerEventHandler(self.onIdentifiedHandler, Identified)
   switch.addPeerEventHandler(self.onLeftHandler, Left)
+  switch.peerStore[ProtoBook].addHandler(self.onProtoBookHandler)
   self.running = true
   switch.addressManager.addMapper(self.addressMapper, AddrSource.Circuit)
   self.runner = self.innerRun(switch)
@@ -203,8 +225,10 @@ proc shutdown(
   self.backingOff.clear()
   switch.removePeerEventHandler(self.onIdentifiedHandler, Identified)
   switch.removePeerEventHandler(self.onLeftHandler, Left)
+  switch.peerStore[ProtoBook].removeHandler(self.onProtoBookHandler)
   self.onIdentifiedHandler = nil
   self.onLeftHandler = nil
+  self.onProtoBookHandler = nil
   switch.addressManager.removeMapper(self.addressMapper)
   self.addressMapper = nil
   await switch.refreshAddresses()

@@ -13,13 +13,17 @@ import
     crypto/crypto,
     protocols/connectivity/relay/relay,
     protocols/connectivity/relay/client,
+    protocols/connectivity/relay/utils,
     services/autorelayservice,
     utils/future,
   ]
 import ../../tools/[unittest, crypto, switch_builder, multiaddress]
 
-proc createSwitch(r: Relay): Switch =
-  return makeStandardSwitchBuilder(TcpAutoAddress).withCircuitRelay(r).build()
+proc createSwitch(r: Relay, identifyPusher = false): Switch =
+  return makeStandardSwitchBuilder(TcpAutoAddress)
+    .withCircuitRelay(r)
+    .withIdentifyPusher(identifyPusher)
+    .build()
 
 proc startAutorelaySwitch(switch: Switch, service: AutoRelayService) {.async.} =
   await switch.start()
@@ -42,6 +46,43 @@ proc buildRelayMA(switchRelay: Switch, switchClient: Switch): seq[MultiAddress] 
         .get()
     )
   addrs
+
+proc connectForPush(client, relay: Switch) {.async.} =
+  ## Connects `client` to `relay`, and waits until `relay` can push to `client`.
+  let identified = newFuture[void]()
+  proc onIdentified(
+      peerId: PeerId, event: PeerEvent
+  ) {.async: (raises: [CancelledError]).} =
+    if peerId == client.peerId:
+      identified.completeOnce()
+
+  # `IdentifyPusher` added its handler first, thus it knows the peer before this one.
+  relay.addPeerEventHandler(onIdentified, PeerEventKind.Identified)
+  defer:
+    relay.removePeerEventHandler(onIdentified, PeerEventKind.Identified)
+  await client.connect(relay)
+  await identified
+
+proc startHop(switch: Switch): Future[Relay] {.async.} =
+  ## Starts a hop server on a switch that is in operation.
+  let relay = Relay.new()
+  relay.setup(switch)
+  await relay.start()
+  switch.mount(relay)
+  relay
+
+proc stopHop(switch: Switch, relay: Relay) {.async.} =
+  check switch.unmount(relay)
+  await relay.stop()
+
+proc yieldTurn(): Future[void] =
+  ## Schedules resumption behind any callbacks already queued on the event loop.
+  let fut = newFuture[void]("yieldTurn")
+  callSoon(
+    proc(udata: pointer) {.gcsafe.} =
+      fut.complete()
+  )
+  fut
 
 suite "Autorelay":
   asyncTeardown:
@@ -392,6 +433,239 @@ suite "Autorelay":
     await allFutures(
       stopAutorelaySwitch(switchClient, autorelay), rel1.stop(), rel3.stop()
     )
+
+  asyncTest "a connected peer that starts its hop server gives a reservation":
+    privateAccess(AutoRelayService)
+    let reserved = newFuture[seq[MultiAddress]]()
+    proc onReservation(addresses: seq[MultiAddress]) =
+      reserved.completeOnce(addresses)
+
+    switchRelay = createSwitch(nil, identifyPusher = true)
+    relayClient = RelayClient.new()
+    autorelay = AutoRelayService.new(1, relayClient, onReservation, rng())
+    switchClient = createSwitch(relayClient, identifyPusher = true)
+    await allFutures(startAutorelaySwitch(switchClient, autorelay), switchRelay.start())
+    defer:
+      await allFutures(stopAutorelaySwitch(switchClient, autorelay), switchRelay.stop())
+
+    await switchClient.connectForPush(switchRelay)
+    # The service read the `Identified` event, and it found no relay.
+    await yieldTurn()
+    check:
+      not autorelay.peerAvailable.isSet()
+      autorelay.relayPeers.len == 0
+
+    discard await switchRelay.startHop()
+    let relayMAs = buildRelayMA(switchRelay, switchClient)
+    check:
+      (await reserved) == relayMAs
+      autorelay.getAddresses() == relayMAs
+      relayMAs.allIt(it in switchClient.peerAddrs)
+
+  asyncTest "a relay that stops its hop server loses only its own reservation":
+    privateAccess(AutoRelayService)
+    privateAccess(Switch)
+    let
+      stoppedHop = Relay.new()
+      rel1 = createSwitch(stoppedHop, identifyPusher = true)
+      rel2 = createSwitch(Relay.new(), identifyPusher = true)
+    var updates: seq[seq[MultiAddress]]
+    let updated = newAsyncEvent()
+    proc onReservation(addresses: seq[MultiAddress]) =
+      updates.add(addresses)
+      updated.fire()
+
+    relayClient = RelayClient.new()
+    autorelay = AutoRelayService.new(2, relayClient, onReservation, rng())
+    switchClient = createSwitch(relayClient, identifyPusher = true)
+    await allFutures(
+      startAutorelaySwitch(switchClient, autorelay), rel1.start(), rel2.start()
+    )
+    defer:
+      await allFutures(
+        stopAutorelaySwitch(switchClient, autorelay), rel1.stop(), rel2.stop()
+      )
+    await switchClient.connectForPush(rel1)
+    await switchClient.connectForPush(rel2)
+    let
+      relay1MAs = buildRelayMA(rel1, switchClient)
+      relay2MAs = buildRelayMA(rel2, switchClient)
+    while updates.len < 2:
+      updated.clear()
+      await updated.wait()
+    check:
+      updates.len == 2
+      (relay1MAs & relay2MAs).allIt(it in switchClient.peerAddrs)
+    let healthyReservation = autorelay.relayPeers[rel2.peerId]
+    updates.setLen(0)
+
+    await rel1.stopHop(stoppedHop)
+    while updates.len < 1:
+      updated.clear()
+      await updated.wait()
+    if not switchClient.addressRefreshFut.isNil():
+      await switchClient.addressRefreshFut
+    check:
+      autorelay.getAddresses() == relay2MAs
+      relay1MAs.allIt(it notin switchClient.peerAddrs)
+      switchClient.isConnected(rel1)
+      rel1.peerId notin autorelay.relayPeers
+      autorelay.relayPeers[rel2.peerId] == healthyReservation
+      not healthyReservation.finished()
+      relay2MAs.allIt(it in switchClient.peerAddrs)
+      # There was only one update, thus the addresses of the healthy relay stayed.
+      updates == @[relay2MAs]
+
+  asyncTest "a relay that stops its hop server leaves its slot to a different relay":
+    privateAccess(AutoRelayService)
+    let
+      stoppedHop = Relay.new()
+      rel1 = createSwitch(stoppedHop, identifyPusher = true)
+      rel2 = createSwitch(nil, identifyPusher = true)
+      updated = newAsyncEvent()
+    var latest: seq[MultiAddress]
+    proc onReservation(addresses: seq[MultiAddress]) {.gcsafe, raises: [].} =
+      latest = addresses
+      updated.fire()
+
+    relayClient = RelayClient.new()
+    autorelay = AutoRelayService.new(1, relayClient, onReservation, rng())
+    switchClient = createSwitch(relayClient, identifyPusher = true)
+    await allFutures(
+      startAutorelaySwitch(switchClient, autorelay), rel1.start(), rel2.start()
+    )
+    defer:
+      await allFutures(
+        stopAutorelaySwitch(switchClient, autorelay), rel1.stop(), rel2.stop()
+      )
+    await switchClient.connectForPush(rel1)
+    await switchClient.connectForPush(rel2)
+    let
+      relay1MAs = buildRelayMA(rel1, switchClient)
+      relay2MAs = buildRelayMA(rel2, switchClient)
+    while latest != relay1MAs:
+      updated.clear()
+      await updated.wait()
+    check autorelay.getAddresses() == relay1MAs
+
+    # The only slot is in use, thus the second relay waits.
+    let rel2HopSeen = newFuture[void]()
+    let protoBook = switchClient.peerStore[ProtoBook]
+    proc onProtoChanged(peerId: PeerId) {.gcsafe, raises: [].} =
+      if peerId == rel2.peerId and RelayV2HopCodec in protoBook[peerId]:
+        rel2HopSeen.completeOnce()
+
+    protoBook.addHandler(onProtoChanged)
+    defer:
+      protoBook.removeHandler(onProtoChanged)
+    discard await rel2.startHop()
+    await rel2HopSeen
+    check toSeq(autorelay.relayPeers.keys) == @[rel1.peerId]
+
+    privateAccess(Switch)
+    await rel1.stopHop(stoppedHop)
+    while latest != relay2MAs:
+      updated.clear()
+      await updated.wait()
+    if not switchClient.addressRefreshFut.isNil():
+      await switchClient.addressRefreshFut
+    check:
+      autorelay.getAddresses() == relay2MAs
+      relay2MAs.allIt(it in switchClient.peerAddrs)
+      relay1MAs.allIt(it notin switchClient.peerAddrs)
+
+  asyncTest "a deleted ProtoBook entry keeps the reservation":
+    privateAccess(AutoRelayService)
+    let reserved = newFuture[seq[MultiAddress]]()
+    proc onReservation(addresses: seq[MultiAddress]) =
+      reserved.completeOnce(addresses)
+
+    switchRelay = createSwitch(Relay.new())
+    relayClient = RelayClient.new()
+    autorelay = AutoRelayService.new(1, relayClient, onReservation, rng())
+    switchClient = createSwitch(relayClient)
+    await allFutures(startAutorelaySwitch(switchClient, autorelay), switchRelay.start())
+    defer:
+      await allFutures(stopAutorelaySwitch(switchClient, autorelay), switchRelay.stop())
+    await switchClient.connect(switchRelay)
+    let relayMAs = buildRelayMA(switchRelay, switchClient)
+    check:
+      (await reserved) == relayMAs
+      autorelay.getAddresses() == relayMAs
+    let reservation = autorelay.relayPeers[switchRelay.peerId]
+
+    check switchClient.peerStore[ProtoBook].del(switchRelay.peerId)
+    await yieldTurn()
+    check:
+      not reservation.finished()
+      autorelay.getAddresses() == relayMAs
+
+  asyncTest "a protocol update wakes the service only for a peer that it can use":
+    privateAccess(AutoRelayService)
+    let
+      other = createSwitch(nil)
+      reserved = newFuture[void]()
+    proc onReservation(addresses: seq[MultiAddress]) =
+      if addresses.len > 0:
+        reserved.completeOnce()
+
+    switchRelay = createSwitch(Relay.new())
+    relayClient = RelayClient.new()
+    autorelay = AutoRelayService.new(2, relayClient, onReservation, rng())
+    switchClient = createSwitch(relayClient)
+    await allFutures(
+      startAutorelaySwitch(switchClient, autorelay), switchRelay.start(), other.start()
+    )
+    defer:
+      await allFutures(
+        stopAutorelaySwitch(switchClient, autorelay), switchRelay.stop(), other.stop()
+      )
+    await switchClient.connect(switchRelay)
+    await switchClient.connect(other)
+    await reserved
+    await yieldTurn()
+    check:
+      autorelay.getAddresses().len > 0
+      not autorelay.peerAvailable.isSet()
+
+    proc wakesOn(peerId: PeerId, codec: ProtoCodec): bool =
+      switchClient.peerStore[ProtoBook][peerId] = @[codec]
+      autorelay.peerAvailable.isSet()
+
+    check:
+      not wakesOn(PeerId.random(), RelayV2HopCodec) # not connected
+      not wakesOn(other.peerId, RelayV2StopCodec) # no hop server
+      not wakesOn(switchRelay.peerId, RelayV2HopCodec) # already a relay
+    autorelay.maxNumRelays = 1
+    check not wakesOn(other.peerId, RelayV2HopCodec) # no free slot
+    autorelay.maxNumRelays = 2
+    check wakesOn(other.peerId, RelayV2HopCodec)
+
+  asyncTest "stop removes the ProtoBook handler":
+    privateAccess(AutoRelayService)
+    privateAccess(PeerStore)
+    privateAccess(typeof(PeerStore().books.getOrDefault("")))
+    relayClient = RelayClient.new()
+    autorelay = AutoRelayService.new(1, relayClient, nil, rng())
+    switchClient = createSwitch(relayClient)
+    await switchClient.start()
+    defer:
+      await stopAutorelaySwitch(switchClient, autorelay)
+
+    let protoBook = switchClient.peerStore[ProtoBook]
+    protoBook.addHandler(
+      proc(peerId: PeerId) {.gcsafe, raises: [].} =
+        discard
+    )
+    let otherHandlers = toSeq(protoBook.changeHandlers)
+    for cycle in 1 .. 2:
+      checkpoint "cycle " & $cycle
+      await autorelay.start(switchClient)
+      check protoBook.changeHandlers.len == otherHandlers.len + 1
+      await autorelay.stop(switchClient)
+      check:
+        protoBook.changeHandlers == otherHandlers
+        autorelay.onProtoBookHandler.isNil()
 
   func callbackCount(fut: FutureBase): int =
     # chronos keeps the first callback in `internalCallback`, the rest in `internalCallbacks`
