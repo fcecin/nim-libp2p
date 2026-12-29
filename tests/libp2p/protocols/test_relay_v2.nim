@@ -283,7 +283,7 @@ suite "Circuit Relay V2":
           proc(
               data: sink(seq[byte])
           ) {.async: (raises: [CancelledError, LPStreamError]).} =
-            await sleepAsync(chronos.timer.hours(1))
+            await waitForCancellation()
         )
         request = encode(
           HopMessage(
