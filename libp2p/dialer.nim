@@ -100,6 +100,14 @@ proc onBackoff(self: Dialer, address: MultiAddress, peerId: Opt[PeerId]): bool =
     return backoff.blocked(backoffKey(address, peerId))
   false
 
+func backoffToRecord(self: Dialer, bypassBackoff: bool): Opt[DialBackoff] =
+  ## None for a dial that bypasses the backoff.
+  ## A remote peer selects the addresses of that dial, and it must not fill the table.
+  if bypassBackoff:
+    Opt.none(DialBackoff)
+  else:
+    self.dialBackoff
+
 proc dialAndUpgrade*(
     self: Dialer,
     peerId: Opt[PeerId],
@@ -110,8 +118,10 @@ proc dialAndUpgrade*(
     forceDial = false,
     reach = DialReach(),
     bypassBackoff = false,
+    recordAddress = true,
 ): Future[Muxer] {.async: (raises: [CancelledError]).} =
   ## Dial one resolved address, below candidate selection. Nil when no transport connects.
+  ## With `recordAddress`, the peer store keeps an address that connects as verified.
 
   let transport = self.transportFor(addrs).valueOr:
     return nil
@@ -153,7 +163,7 @@ proc dialAndUpgrade*(
         (Moment.now() - dialStarted).milliseconds, labelValues = ["failed"]
       )
       libp2p_dial_duration_seconds.observeDuration(dialStarted, ["failed"])
-      self.dialBackoff.ifValue(backoff):
+      self.backoffToRecord(bypassBackoff).ifValue(backoff):
         backoff.recordFailure(backoffKey(addrs, peerId))
       return nil # Try the next address
 
@@ -180,7 +190,7 @@ proc dialAndUpgrade*(
         (Moment.now() - dialStarted).milliseconds, labelValues = ["upgrade_failed"]
       )
       libp2p_dial_duration_seconds.observeDuration(dialStarted, ["upgrade_failed"])
-      self.dialBackoff.ifValue(backoff):
+      self.backoffToRecord(bypassBackoff).ifValue(backoff):
         backoff.recordFailure(backoffKey(addrs, peerId))
 
       # Try other address
@@ -194,12 +204,13 @@ proc dialAndUpgrade*(
   )
   libp2p_dial_duration_seconds.observeDuration(dialStarted, ["success"])
 
-  self.dialBackoff.ifValue(backoff):
+  self.backoffToRecord(bypassBackoff).ifValue(backoff):
     backoff.recordSuccess(backoffKey(addrs, peerId))
 
-  let filtered = self.peerStore.addressPolicy.filterAddrs(@[addrs])
-  if filtered.len > 0:
-    self.peerStore[AddressBook].markConnected(mux.connection.peerId, filtered[0])
+  if recordAddress:
+    let filtered = self.peerStore.addressPolicy.filterAddrs(@[addrs])
+    if filtered.len > 0:
+      self.peerStore[AddressBook].markConnected(mux.connection.peerId, filtered[0])
 
   mux
 
@@ -396,6 +407,7 @@ proc dialInOrder(
     forceDial: bool,
     reach: DialReach,
     bypassBackoff: bool,
+    recordAddress: bool,
 ): Future[Muxer] {.async: (raises: [CancelledError]).} =
   ## Resolve one address at a time and dial it right away, up to `MaxDialCandidates` dials.
 
@@ -413,7 +425,7 @@ proc dialInOrder(
       for candidate in resolvedCandidates:
         let mux = await self.dialAndUpgrade(
           candidate.peerId, candidate.hostname, candidate.address, dir, deadline,
-          forceDial, reach, bypassBackoff,
+          forceDial, reach, bypassBackoff, recordAddress,
         )
         if not isNil(mux):
           return mux
@@ -431,6 +443,7 @@ proc dialRanked(
     forceDial: bool,
     reach: DialReach,
     bypassBackoff: bool,
+    recordAddress: bool,
 ): DialAttempt =
   ## Dial the wire addresses at once and each name's addresses as it resolves, best rank first.
 
@@ -440,7 +453,7 @@ proc dialRanked(
     attempt = proc(candidate: DialCandidate): DialAttempt =
       self.dialAndUpgrade(
         candidate.peerId, candidate.hostname, candidate.address, dir, deadline,
-        forceDial, reach, bypassBackoff,
+        forceDial, reach, bypassBackoff, recordAddress,
       ),
     expand = proc(candidate: DialCandidate): CandidateLookup =
       self.expandCandidate(candidate, deadline),
@@ -460,6 +473,7 @@ proc tryDialAndUpgrade(
     forceDial: bool,
     reach: DialReach,
     bypassBackoff = false,
+    recordAddress = true,
 ): Future[LPResult[Muxer]] {.async: (raises: [CancelledError]).} =
   let dialAddrs = normalizedDialAddrs(peerId, addrs)
   trace "Peer dial started", peerId, addresses = dialAddrs
@@ -475,14 +489,16 @@ proc tryDialAndUpgrade(
       failed = reach.failed,
       cancelled = reach.cancelled
 
+  # A QUIC hole punch ends only when it is cancelled.
+  # In order, the first address of a coordinated dial would keep out all the others.
   let mux =
-    if self.dialRanking:
+    if self.dialRanking or bypassBackoff:
       await self.dialRanked(
-        peerId, dialAddrs, dir, deadline, forceDial, reach, bypassBackoff
+        peerId, dialAddrs, dir, deadline, forceDial, reach, bypassBackoff, recordAddress
       )
     else:
       await self.dialInOrder(
-        peerId, dialAddrs, dir, deadline, forceDial, reach, bypassBackoff
+        peerId, dialAddrs, dir, deadline, forceDial, reach, bypassBackoff, recordAddress
       )
   if not mux.isNil:
     outcome = "connected"
@@ -500,11 +516,12 @@ proc dialAndUpgrade*(
     forceDial = false,
     reach = DialReach(),
     bypassBackoff = false,
+    recordAddress = true,
 ): Future[Muxer] {.async: (raises: [CancelledError]).} =
   ## Dial the addresses, sharing one `deadline`. Nil when all of them fail.
   (
     await self.tryDialAndUpgrade(
-      peerId, addrs, dir, deadline, forceDial, reach, bypassBackoff
+      peerId, addrs, dir, deadline, forceDial, reach, bypassBackoff, recordAddress
     )
   ).valueOr:
     nil
@@ -549,7 +566,7 @@ proc acquireDialLock(
   dialLock
 
 proc finishUpgrade(
-    self: Dialer, muxed: Muxer, dir: Direction
+    self: Dialer, muxed: Muxer, dir: Direction, recordAddress = true
 ): Future[LPResult[void]] {.async: (raises: [CancelledError]).} =
   ## Store the muxer, learn who is on the other end, and announce the peer.
   var finished = false
@@ -564,7 +581,7 @@ proc finishUpgrade(
     # Its own budget, not the dial's leftovers: the connection stands at this
     # point, and a remote that never answers identify would otherwise hold the
     # peer's dial lock for as long as that connection lives.
-    await self.peerStore.identify(muxed, dir).wait(self.dialTimeout)
+    await self.peerStore.identify(muxed, dir, recordAddress).wait(self.dialTimeout)
   except AsyncTimeoutError, IdentityNoMatchError, IdentityInvalidMsgError,
       MultiStreamError, LPStreamError, MuxerError:
     return err(getCurrentExceptionMsg(), DialerIdentifyCause)
@@ -583,6 +600,7 @@ proc establishConnection(
     reuseConnection: bool,
     dir: Direction,
     bypassBackoff: bool,
+    recordAddress: bool,
 ): Future[LPResult[Muxer]] {.async: (raises: [CancelledError]).} =
   if reuseConnection:
     peerId.ifValue(peerId):
@@ -602,36 +620,41 @@ proc establishConnection(
   let
     dialAddrs = normalizedDialAddrs(peerId, addrs)
     reach = DialReach()
+    dialing = self.dialAndUpgrade(
+      peerId,
+      dialAddrs,
+      dir,
+      Moment.now() + self.dialTimeout,
+      forceDial,
+      reach,
+      bypassBackoff,
+      recordAddress,
+    )
   let muxed =
     try:
-      await self.dialAndUpgrade(
-        peerId,
-        dialAddrs,
-        dir,
-        Moment.now() + self.dialTimeout,
-        forceDial,
-        reach,
-        bypassBackoff,
-      )
+      await dialing
     except CancelledError as e:
+      # The dial can end with a connection before the cancel gets to it.
+      if dialing.completed() and not dialing.value().isNil():
+        await noCancel dialing.value().close()
       slot.release()
       raise e
   if isNil(muxed): # None of the addresses connected
     slot.release()
     if reach.dialed:
-      self.dialBackoff.ifValue(backoff):
+      self.backoffToRecord(bypassBackoff).ifValue(backoff):
         backoff.recordFailure(peerId)
     return err(DialerNoLinkCause)
 
   slot.trackMuxer(muxed)
-  (await self.finishUpgrade(muxed, dir)).isOkOr:
+  (await self.finishUpgrade(muxed, dir, recordAddress)).isOkOr:
     trace "Outgoing connection upgrade failed",
       err = error, peerId = muxed.connection.peerId
-    self.dialBackoff.ifValue(backoff):
+    self.backoffToRecord(bypassBackoff).ifValue(backoff):
       backoff.recordFailure(peerId)
     return err(error)
 
-  self.dialBackoff.ifValue(backoff):
+  self.backoffToRecord(bypassBackoff).ifValue(backoff):
     backoff.recordSuccess(peerId)
   ok(muxed)
 
@@ -643,6 +666,7 @@ proc internalConnect(
     reuseConnection = true,
     dir = Direction.Out,
     bypassBackoff = false,
+    recordAddress = true,
 ): Future[LPResult[Muxer]] {.async: (raises: [CancelledError]).} =
   if peerId == self.localPeerId:
     return err(DialerDialSelfCause)
@@ -652,7 +676,7 @@ proc internalConnect(
   # address block every other address dial.
   let pid = peerId.valueOr:
     return await self.establishConnection(
-      peerId, addrs, forceDial, reuseConnection, dir, bypassBackoff
+      peerId, addrs, forceDial, reuseConnection, dir, bypassBackoff, recordAddress
     )
 
   # Ensure there's only one in-flight attempt per peer
@@ -661,8 +685,40 @@ proc internalConnect(
     self.releaseDialLock(pid, dialLock)
 
   await self.establishConnection(
-    peerId, addrs, forceDial, reuseConnection, dir, bypassBackoff
+    peerId, addrs, forceDial, reuseConnection, dir, bypassBackoff, recordAddress
   )
+
+proc connect*(
+    self: Dialer,
+    peerId: PeerId,
+    addrs: seq[MultiAddress],
+    forceDial: bool,
+    reuseConnection: bool,
+    dir: Direction,
+    bypassBackoff: bool,
+    recordAddress: bool,
+) {.async: (raises: [DialFailedError, CancelledError]).} =
+  ## Connects to a peer without the negotiation of a protocol.
+  ## Without `recordAddress`, the peer store does not keep the address as verified.
+  ## `LastSeenOutboundBook` also does not change.
+
+  if self.connManager.connCount(peerId) > 0 and reuseConnection:
+    return
+
+  (
+    await self.internalConnect(
+      Opt.some(peerId),
+      addrs,
+      forceDial,
+      reuseConnection,
+      dir,
+      bypassBackoff,
+      recordAddress,
+    )
+  ).isOkOr:
+    raise error.toException(
+      DialFailedError, "failed connect: peer_id=" & $peerId & " addrs=" & $addrs
+    )
 
 method connect*(
     self: Dialer,
@@ -673,21 +729,19 @@ method connect*(
     dir = Direction.Out,
     bypassBackoff = false,
 ) {.async: (raises: [DialFailedError, CancelledError]).} =
-  ## connect remote peer without negotiating
-  ## a protocol
-  ##
-
-  if self.connManager.connCount(peerId) > 0 and reuseConnection:
-    return
-
-  (
-    await self.internalConnect(
-      Opt.some(peerId), addrs, forceDial, reuseConnection, dir, bypassBackoff
-    )
-  ).isOkOr:
-    raise error.toException(
-      DialFailedError, "failed connect: peer_id=" & $peerId & " addrs=" & $addrs
-    )
+  ## Connect remote peer without negotiating a protocol.
+  # The base method has no `recordAddress`.
+  # Only a coordinated dial bypasses the backoff, and its NAT mapping closes again.
+  # Thus its address is no proof for a later dial.
+  await self.connect(
+    peerId,
+    addrs,
+    forceDial,
+    reuseConnection,
+    dir,
+    bypassBackoff,
+    recordAddress = not bypassBackoff,
+  )
 
 method connect*(
     self: Dialer, address: MultiAddress, allowUnknownPeerId = false

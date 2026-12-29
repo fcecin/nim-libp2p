@@ -449,6 +449,30 @@ suite "NATService":
       nat.autonatV2Service.isNone()
       nat.networkReachability == NetworkReachability.Unknown
 
+  asyncTest "holePunchingConfig gives its settings to the HPService":
+    privateAccess(NATService)
+    privateAccess(HPService)
+    for (config, perPeer, cooldown) in [
+      (holePunchingConfig(), 1, 30.seconds),
+      (
+        holePunchingConfig(
+          hpConfig =
+            HPServiceConfig(maxIncomingStreamsPerPeer: 3, peerCooldown: 5.seconds)
+        ),
+        3,
+        5.seconds,
+      ),
+    ]:
+      let switch = makeSwitch(config, @[TcpAutoAddress])
+      await switch.start()
+      defer:
+        await switch.stop()
+      let hp = findNatService(switch).holePunching
+      check:
+        hp.config.maxIncomingStreamsPerPeer == perPeer
+        hp.config.peerCooldown == cooldown
+        hp.config.maxIncomingStreamsTotal == 32
+
   test "build raises when config has less then one maxNumRelays":
     let cfg = holePunchingConfig(maxNumRelays = 0)
     expectMsgContains LPError, "maxNumRelays must be >= 1":
