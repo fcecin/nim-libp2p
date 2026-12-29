@@ -614,13 +614,14 @@ suite "Hole Punching":
     net.private.stubDials()
 
     await net.startUpgrade(hp)
-    checkUntilTimeout:
+    await hp.waitUpgrades()
+    check:
       net.openConns() == (relayed: 0, direct: 1)
-    check log.attempts ==
-      @[
-        (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed),
-        (HPUpgradeRole.Initiator, HPUpgradeMethod.Punch, HPUpgradeOutcome.Ok),
-      ]
+      log.attempts ==
+        @[
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Failed),
+          (HPUpgradeRole.Initiator, HPUpgradeMethod.Punch, HPUpgradeOutcome.Ok),
+        ]
     await net.waitDirectIdentified()
 
   asyncTest "HPService reports a hole punch at both peers":
