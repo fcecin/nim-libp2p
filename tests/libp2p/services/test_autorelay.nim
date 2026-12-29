@@ -702,8 +702,14 @@ suite "Autorelay":
     await rel2HopSeen
     check toSeq(autorelay.relayPeers.keys) == @[rel1.peerId]
 
+    privateAccess(Switch)
     await rel1.stopHop(stoppedHop)
-    checkUntilTimeout:
+    while latest != relay2MAs:
+      updated.clear()
+      await updated.wait()
+    if not switchClient.addressRefreshFut.isNil():
+      await switchClient.addressRefreshFut
+    check:
       autorelay.getAddresses() == relay2MAs
       relay2MAs.allIt(it in switchClient.peerAddrs)
       relay1MAs.allIt(it notin switchClient.peerAddrs)
