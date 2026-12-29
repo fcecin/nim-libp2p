@@ -78,7 +78,8 @@ proc sync(
 
   await stream.send(MsgType.Sync, @[]).wait(self.handshakeTimeout)
   trace "Dcutr initiator sent a Sync message"
-  await sleepAsync(halfRtt)
+  # Delay by half the measured RTT so both peers dial simultaneously.
+  await sleepAsync(halfRtt) #nolint
 
   # Without a target, this node still waits, because the peer can dial it.
   await switch.connectDirectly(
