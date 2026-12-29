@@ -125,6 +125,14 @@ proc waitUpgrades(hp: HPService) {.async.} =
   while hp.upgradeTasks.anyIt(not it.finished()):
     await allFutures(hp.upgradeTasks)
 
+proc yieldTurn(): Future[void] =
+  let fut = newFuture[void]("yieldTurn")
+  callSoon(
+    proc(udata: pointer) {.gcsafe.} =
+      fut.complete()
+  )
+  fut
+
 proc refusesPunch(hp: HPService, peerId: PeerId): Future[bool] {.async.} =
   ## A handler that accepts this silent stream would wait for `peerId` to write.
   let stream = RelayConnection.new(TestBufferStream.new(), 0, 0)
@@ -1468,7 +1476,9 @@ suite "Hole Punching":
       await net.stop(hp)
     let dials = net.private.stubDials(plain = DialBehavior.Hold)
     await net.startUpgrade(hp)
-    checkUntilTimeout:
+    await dials.holding.wait()
+    await yieldTurn()
+    check:
       dials.held == 1
       Switch(net.private).pendingUpgrades == 0
 
