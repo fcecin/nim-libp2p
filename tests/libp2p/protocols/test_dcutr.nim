@@ -1408,7 +1408,7 @@ suite "Dcutr":
       maxRunning = max(maxRunning, running)
       defer:
         # A cancelled dial needs some time to release its resources.
-        await noCancel sleepAsync(30.millis)
+        await noCancel sleepAsync(30.millis) #nolint
         running.dec()
       await waitForCancellation()
 
