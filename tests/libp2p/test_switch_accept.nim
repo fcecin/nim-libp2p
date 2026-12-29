@@ -10,6 +10,7 @@ import
     builders, switch, dial, multiaddress, wire, transports/transport, stream/connection
   ]
 import ../../libp2p/protocols/protocol
+import ../../libp2p/protocols/connectivity/relay/rconn
 import ../../libp2p/transports/tcptransport
 import ../../libp2p/transports/memorytransport except MemoryAutoAddress
 import ../stubs/transportstub
@@ -54,6 +55,21 @@ method accept(
   conn.observedAddr = Opt.some(self.sourceAddresses[self.accepted])
   self.accepted.inc()
   return conn
+
+type RelayedSourceTransport = ref object of MemoryTransport
+  relayedLeft: int ## The number of next connections to accept as relayed ones.
+  accepting: AsyncEvent ## Set when the transport can receive the next dial.
+
+method accept(
+    self: RelayedSourceTransport
+): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+  let pending = procCall MemoryTransport(self).accept()
+  self.accepting.fire()
+  let conn = await pending
+  if self.relayedLeft == 0:
+    return conn
+  self.relayedLeft.dec()
+  RelayConnection.new(conn, limitDuration = 0, limitData = 0)
 
 type SlowStopProtocol = ref object of LPProtocol
   stopping, release: AsyncEvent
@@ -317,6 +333,53 @@ suite "Pending inbound upgrades":
     for conn in connections:
       await conn.close()
     checkUntilTimeout:
+      server.pendingUpgrades == 0
+      server.pendingUpgradesBySource.len == 0
+
+  asyncTest "relayed connections share one pending budget and do not block direct ones":
+    let server = SwitchBuilder
+      .new()
+      .withRng(rng())
+      .withNoise()
+      .withMplex()
+      .withAddresses(@[MemoryAutoAddress()])
+      .withTransport(
+        proc(config: TransportConfig): Transport =
+          let transport = RelayedSourceTransport(
+            upgrader: config.upgr,
+            rng: rng(),
+            relayedLeft: MaxPendingUpgradesPerSource + 1,
+            accepting: newAsyncEvent(),
+          )
+          transport.initialize()
+          transport
+      )
+      .build()
+    let peer = makeStandardSwitch(MemoryAutoAddress())
+    startAndDeferStop(@[server, peer])
+    var connections: seq[RawConn]
+    defer:
+      for conn in connections:
+        await conn.close()
+    let accepting = RelayedSourceTransport(server.transports[0]).accepting
+    for _ in 0 .. MaxPendingUpgradesPerSource:
+      await accepting.wait()
+      accepting.clear()
+      connections.add(await peer.transports[0].dial("", server.peerAddrs[0]))
+
+    # The server closes the connection that is over the budget.
+    var buffer: byte
+    check:
+      (await connections[^1].readOnce(addr buffer, 1)) == 0
+      server.pendingUpgrades == MaxPendingUpgradesPerSource
+      toSeq(server.pendingUpgradesBySource.values) == @[MaxPendingUpgradesPerSource]
+
+    await accepting.wait()
+    await peer.connect(server)
+    check peer.isConnected(server)
+
+    await server.stop()
+    check:
       server.pendingUpgrades == 0
       server.pendingUpgradesBySource.len == 0
 

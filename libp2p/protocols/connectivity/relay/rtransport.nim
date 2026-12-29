@@ -107,23 +107,22 @@ proc tryDial*(
       return err(e, RelayDialPeerFailedCause)
   conn.dir = Direction.Out
 
-  var dialedConn: Stream = conn
+  # `isRelayed` finds a relayed connection by this wrapper, for v1 and for v2.
+  let relayConn = RelayConnection.new(conn, 0, 0)
   let dialed =
     try:
       if conn.protocol == RelayV1Codec:
-        await self.client.tryDialPeerV1(conn, address.dstPeerId, @[])
+        await self.client.tryDialPeerV1(relayConn, address.dstPeerId, @[])
       elif conn.protocol == RelayV2HopCodec:
-        let rc = RelayConnection.new(conn, 0, 0)
-        dialedConn = rc
-        await self.client.tryDialPeerV2(rc, address.dstPeerId, @[])
+        await self.client.tryDialPeerV2(relayConn, address.dstPeerId, @[])
       else:
         LPResult[RawConn].err(RelayUnexpectedRelayProtocolCause)
     except CancelledError as e:
-      safeClose(dialedConn)
+      safeClose(relayConn)
       raise e
 
   if dialed.isErr():
-    safeClose(dialedConn)
+    safeClose(relayConn)
     return err(
       dialed.error.wrapError(LPResultError.init(RelayDialFailedCause, $conn.protocol))
     )

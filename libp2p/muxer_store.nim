@@ -5,12 +5,12 @@ import std/[tables, sequtils]
 import results
 from peerinfo import PeerId
 from muxers/muxer import Muxer
-from stream/connection import Direction
+from stream/connection import Direction, atEof, closed, isRelayed
 
 const MuxerStoreNoConnectionsCause = "No connections for peer"
 
 type MuxerStore* = ref object
-  muxed: Table[PeerId, seq[Muxer]]
+  muxed: Table[PeerId, seq[Muxer]] # the muxers of each peer, oldest first
 
 proc getAll*(s: MuxerStore): Table[PeerId, seq[Muxer]] =
   return s.muxed
@@ -47,7 +47,8 @@ proc remove*(s: MuxerStore, muxer: Muxer): bool =
   s.muxed.withValue(peerId, muxers):
     let idx = muxers[].find(muxer)
     if idx >= 0:
-      muxers[].del(idx)
+      # `delete` keeps the order that `selectMuxer` uses.
+      muxers[].delete(idx)
       if muxers[].len == 0:
         s.muxed.del(peerId)
       return true
@@ -75,11 +76,21 @@ proc getPeers*(s: MuxerStore, dir: Direction): seq[PeerId] =
   return peers
 
 proc selectMuxer*(s: MuxerStore, peerId: PeerId, dir: Direction): Muxer =
+  ## Selects the newest open direct muxer with direction `dir`.
+  ## If no direct muxer is open, selects the newest open relayed one.
+  ## Returns nil when no muxer with this direction is open.
+  var relayed: Muxer
   s.muxed.withValue(peerId, muxers):
-    for _, m in muxers[]:
-      if m.connection.dir == dir:
+    # An old connection can be dead before its transport reports the failure.
+    for i in countdown(muxers[].high, 0):
+      let m = muxers[][i]
+      if m.connection.dir != dir or m.connection.closed or m.connection.atEof:
+        continue
+      if not m.connection.isRelayed():
         return m
-  return nil
+      if relayed.isNil():
+        relayed = m
+  return relayed
 
 proc clear*(s: MuxerStore) =
   s.muxed.clear()

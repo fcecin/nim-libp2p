@@ -41,6 +41,8 @@ logScope:
   topics = "libp2p switch"
 
 const
+  RelayedUpgradeSource = "relayed"
+    ## The one source of all relayed connections that have no observed IP.
   ConcurrentUpgrades* = 32
   MaxRejectedConnectionCloses = ConcurrentUpgrades
   UpgradeTimeout* = 30.seconds
@@ -485,7 +487,11 @@ proc accept(s: Switch, transport: Transport) {.async: (raises: []).} =
           of IpAddressFamily.IPv6:
             # Rotating addresses within an IPv6 /56 must not bypass admission.
             observer = $ip.address_v6[0 .. 6]
-      # Without an IP, only the global pending budget applies.
+      # A relayed connection has no IP of its remote peer.
+      # One shared budget keeps relayed handshakes from using all pending slots.
+      if observer.len == 0 and conn.isRelayed():
+        observer = RelayedUpgradeSource
+      # Without a source, only the global pending budget applies.
       let slot =
         if s.pendingUpgrades >= pendingLimit or (
           observer.len > 0 and
