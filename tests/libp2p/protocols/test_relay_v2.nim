@@ -24,7 +24,7 @@ import
   ]
 import
   ../../tools/[
-    unittest, crypto, switch_builder, multiaddress, bufferstream, lifecycle,
+    unittest, crypto, futures, switch_builder, multiaddress, bufferstream, lifecycle,
     metrics_utils,
   ]
 
@@ -77,7 +77,7 @@ type StalledDialer = ref object of Dialer
 method dial(
     self: StalledDialer, peerId: PeerId, protos: seq[ProtoCodec]
 ): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
-  await sleepAsync(chronos.timer.hours(1))
+  await waitForCancellation()
   raise newException(DialFailedError, "stalled dial")
 
 proc createStalledRelay(dst: PeerId): Relay =
