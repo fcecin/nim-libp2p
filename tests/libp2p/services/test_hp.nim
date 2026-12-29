@@ -744,10 +744,11 @@ suite "Hole Punching":
     await dials.holding.wait()
     await net.connectDirectly()
     dials.failHeld.fire()
-    checkUntilTimeout:
+    await hp.waitUpgrades()
+    check:
       net.openConns() == (relayed: 0, direct: 1)
-    check log.attempts ==
-      @[(HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Ok)]
+      log.attempts ==
+        @[(HPUpgradeRole.Initiator, HPUpgradeMethod.Direct, HPUpgradeOutcome.Ok)]
     await net.waitDirectIdentified()
 
   asyncTest "relayed connection stays open for a grace period after the upgrade":
