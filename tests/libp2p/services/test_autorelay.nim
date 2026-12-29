@@ -399,8 +399,10 @@ suite "Autorelay":
       {rel1.peerId: addrs1, rel2.peerId: addrs2}.toTable()
 
     await switchClient.disconnect(rel1.peerId)
-    checkUntilTimeout:
-      autorelay.reservedRelayAddresses() == {rel2.peerId: addrs2}.toTable()
+    while latestLen != addrs2.len:
+      updated.clear()
+      await updated.wait()
+    check autorelay.reservedRelayAddresses() == {rel2.peerId: addrs2}.toTable()
 
     await autorelay.stop(switchClient)
     check autorelay.reservedRelayAddresses().len == 0
