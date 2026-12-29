@@ -6,6 +6,7 @@
 import chronos, net, sequtils
 import
   ../../../libp2p/[
+    connmanager,
     switch,
     protocols/protocol,
     multiaddress,
@@ -265,12 +266,25 @@ suite "AutonatV2":
       dialBackSources.add(stream.observedAddr.get())
       await handleDialBack(stream, proto)
 
+    let settled = newAsyncEvent()
+    proc onDisconnected(
+        peerId: PeerId, event: ConnEvent
+    ) {.async: (raises: [CancelledError]).} =
+      if peerId == dst.peerId and src.connManager.connCount(dst.peerId) == 1:
+        settled.fire()
+
+    src.addConnEventHandler(onDisconnected, ConnEventKind.Disconnected)
+    defer:
+      src.removeConnEventHandler(onDisconnected, ConnEventKind.Disconnected)
+
     for _ in 0 ..< 2:
       let response = await client.sendDialRequest(dst.peerId, src.peerAddrs)
       check response.reachability == Reachable
     check dialBackSources.len == dst.peerAddrs.len + 2
-    checkUntilTimeout:
-      src.connManager.connCount(dst.peerId) == 1
+    while src.connManager.connCount(dst.peerId) != 1:
+      settled.clear()
+      await settled.wait()
+    check src.connManager.connCount(dst.peerId) == 1
 
   for transport in ["mplex", "yamux", "quic"]:
     for scenario in [
