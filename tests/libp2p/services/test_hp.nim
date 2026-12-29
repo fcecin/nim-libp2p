@@ -1333,9 +1333,9 @@ suite "Hole Punching":
     let dials = net.private.stubDials()
     await net.startUpgrade(hp)
     await receiver.synced.wait()
-    checkUntilTimeout:
-      hp.upgrades.len == 0
+    await hp.waitUpgrades()
     check:
+      hp.upgrades.len == 0
       receiver.connectMsg.addrs == own[0 .. 0]
       dials.dialed == @[peer[0 .. 0], peer[0 .. 0]]
 
