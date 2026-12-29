@@ -781,12 +781,15 @@ suite "Hole Punching":
       mayClose = false
       checks = 0
     let
+      checkedTwice = newAsyncEvent()
       net = await RelayNetwork.start()
       hp = HPService.new(
         config = HPServiceConfig(
           allowPrivateAddrs: true,
           shouldCloseRelay: proc(conn: RawConn): bool =
             checks.inc()
+            if checks >= 2:
+              checkedTwice.fire()
             mayClose and conn.isRelayed(),
         )
       )
@@ -794,8 +797,7 @@ suite "Hole Punching":
       await net.stop(hp)
 
     await net.startUpgrade(hp)
-    checkUntilTimeout:
-      checks >= 2
+    await checkedTwice.wait()
     check net.openConns() == (relayed: 1, direct: 1)
 
     mayClose = true
