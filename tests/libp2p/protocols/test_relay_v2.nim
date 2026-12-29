@@ -23,8 +23,9 @@ import
     stream/bufferstream,
   ]
 import
-  ../../tools/
-    [unittest, crypto, switch_builder, multiaddress, bufferstream, metrics_utils]
+  ../../tools/[
+    unittest, crypto, futures, switch_builder, multiaddress, bufferstream, metrics_utils
+  ]
 
 proc createSwitch(r: Relay = nil, useYamux: bool = false): Switch =
   let builder =
@@ -75,7 +76,7 @@ type StalledDialer = ref object of Dialer
 method dial(
     self: StalledDialer, peerId: PeerId, protos: seq[ProtoCodec]
 ): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
-  await sleepAsync(chronos.timer.hours(1))
+  await waitForCancellation()
   raise newException(DialFailedError, "stalled dial")
 
 proc createStalledRelay(dst: PeerId): Relay =
