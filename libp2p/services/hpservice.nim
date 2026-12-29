@@ -303,6 +303,40 @@ proc hasReadyDirectConnection(switch: Switch, peerId: PeerId): bool =
     not it.connection.closed and not it.connection.isRelayed() and not it.upgrading
   )
 
+proc waitReadyDirectConnection(
+    switch: Switch, peerId: PeerId, deadline: Moment
+) {.async: (raises: [CancelledError]).} =
+  ## Waits until a direct connection to `peerId` finishes Identify, drops, or times out.
+  if switch.hasReadyDirectConnection(peerId) or not switch.hasDirectConnection(peerId):
+    return
+  let changed = newAsyncEvent()
+  proc onIdentified(
+      other: PeerId, event: PeerEvent
+  ) {.async: (raises: [CancelledError]).} =
+    if other == peerId:
+      changed.fire()
+
+  proc onDisconnected(
+      other: PeerId, event: ConnEvent
+  ) {.async: (raises: [CancelledError]).} =
+    if other == peerId:
+      changed.fire()
+
+  switch.connManager.addPeerEventHandler(onIdentified, PeerEventKind.Identified)
+  switch.connManager.addConnEventHandler(onDisconnected, ConnEventKind.Disconnected)
+  defer:
+    switch.connManager.removePeerEventHandler(onIdentified, PeerEventKind.Identified)
+    switch.connManager.removeConnEventHandler(
+      onDisconnected, ConnEventKind.Disconnected
+    )
+  while true:
+    changed.clear()
+    let remaining = deadline.timeLeft()
+    if remaining.isZero() or switch.hasReadyDirectConnection(peerId) or
+        not switch.hasDirectConnection(peerId):
+      return
+    discard await changed.wait().withTimeout(remaining)
+
 proc closeRelayConns(
     self: HPService, switch: Switch, peerId: PeerId
 ) {.async: (raises: [CancelledError]).} =
@@ -316,12 +350,10 @@ proc closeRelayConns(
       )
     if relayed.len == 0:
       return
-    let expired = deadline.timeLeft().isZero()
-    # Wait for Identify to complete on the direct connection before closing the relay.
-    if not expired and not switch.hasReadyDirectConnection(peerId):
-      await sleepAsync(RelayCloseCheckInterval)
+    if not deadline.timeLeft().isZero() and not switch.hasReadyDirectConnection(peerId):
+      await switch.waitReadyDirectConnection(peerId, deadline)
       continue
-    let mustClose = self.config.shouldCloseRelay.isNil() or expired
+    let mustClose = self.config.shouldCloseRelay.isNil() or deadline.timeLeft().isZero()
     let closable =
       relayed.filterIt(mustClose or self.config.shouldCloseRelay(it.connection))
     if closable.len == 0:
