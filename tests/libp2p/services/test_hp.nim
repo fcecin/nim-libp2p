@@ -1662,7 +1662,7 @@ suite "Hole Punching":
     await net.connectOverRelay()
     while (await identified.get()) != net.public.peerId:
       discard
-    await sleepAsync(50.millis)
+    await yieldTurn()
     check dialStarted.len == 0
 
     release.fire()
