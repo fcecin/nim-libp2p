@@ -4,7 +4,7 @@
 {.used.}
 
 import chronos, net
-import ../../../libp2p/[multiaddress, utils/ipaddr]
+import ../../../libp2p/[multiaddress, utils/ipaddr, wire]
 import ../../tools/[unittest, multiaddress]
 
 suite "IpAddr Utils":
@@ -64,6 +64,39 @@ suite "IpAddr Utils":
     check not isGlobalIP(parseIpAddress("fe80::1"))
     check not isGlobalIP(parseIpAddress("::1"))
     check not isGlobalIP(parseIpAddress("::"))
+
+  test "unmapIPv4 changes only an IPv4-mapped IPv6 address":
+    check unmapIPv4(parseIpAddress("::ffff:8.8.8.8")) == parseIpAddress("8.8.8.8")
+    for text in ["8.8.8.8", "2606:4700::1111", "::8.8.8.8", "::"]:
+      checkpoint text
+      check unmapIPv4(parseIpAddress(text)) == parseIpAddress(text)
+
+  test "isGlobalIP and isGlobalMA examine the IPv4 address in a mapped address":
+    for (ip, isGlobal) in [("::ffff:8.8.8.8", true), ("::ffff:10.0.0.1", false)]:
+      checkpoint ip
+      check:
+        isGlobalIP(parseIpAddress(ip)) == isGlobal
+        isGlobalMA(ma("/ip6/" & ip & "/tcp/4001")) == isGlobal
+
+  test "isGlobalIP and isGlobalMA reject ranges that are not global unicast":
+    for ip in ["224.0.0.1", "239.255.255.255", "240.0.0.1"]:
+      checkpoint ip
+      check:
+        not isGlobalIP(parseIpAddress(ip))
+        not isGlobalMA(ma("/ip4/" & ip & "/tcp/4001"))
+    for ip in [
+      "ff02::1", "ff0e::1", "fec0::1", "2002:0808:0808::1", "64:ff9b::8.8.8.8",
+      "64:ff9b:1::1", "::8.8.8.8",
+    ]:
+      checkpoint ip
+      check:
+        not isGlobalIP(parseIpAddress(ip))
+        not isGlobalMA(ma("/ip6/" & ip & "/tcp/4001"))
+    # 223.0.0.0/8 is the last unicast block before multicast.
+    check isGlobalIP(parseIpAddress("223.5.5.5"))
+
+  test "isGlobalMA is false for a unix address":
+    check not isGlobalMA(ma("/unix/foo"))
 
   test "firstGlobalIP picks the first global address":
     let
