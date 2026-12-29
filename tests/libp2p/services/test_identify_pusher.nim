@@ -25,7 +25,8 @@ import
     switch,
   ]
 import
-  ../../tools/[crypto, lifecycle, metrics_utils, multiaddress, switch_builder, unittest]
+  ../../tools/
+    [crypto, futures, lifecycle, metrics_utils, multiaddress, switch_builder, unittest]
 
 privateAccess(BridgeStream)
 privateAccess(IdentifyPush)
@@ -94,7 +95,7 @@ method readOnce*(
   s.openReads.inc()
   s.isReading.fire()
   try:
-    await sleepAsync(1.hours)
+    await waitForCancellation()
   finally:
     # The cancelled read does not end at once.
     await noCancel sleepAsync(10.milliseconds)
