@@ -369,8 +369,14 @@ suite "Autorelay":
     let
       rel1 = createSwitch(Relay.new())
       rel2 = createSwitch(Relay.new())
+      updated = newAsyncEvent()
+    var latestLen = 0
+    proc onReservation(addresses: seq[MultiAddress]) {.gcsafe, raises: [].} =
+      latestLen = addresses.len
+      updated.fire()
+
     relayClient = RelayClient.new()
-    autorelay = AutoRelayService.new(2, relayClient, nil, rng())
+    autorelay = AutoRelayService.new(2, relayClient, onReservation, rng())
     switchClient = createSwitch(relayClient)
     await allFutures(
       startAutorelaySwitch(switchClient, autorelay), rel1.start(), rel2.start()
@@ -386,9 +392,11 @@ suite "Autorelay":
       addrs2 = buildRelayMA(rel2, switchClient)
     await switchClient.connect(rel1)
     await switchClient.connect(rel2)
-    checkUntilTimeout:
-      autorelay.reservedRelayAddresses() ==
-        {rel1.peerId: addrs1, rel2.peerId: addrs2}.toTable()
+    while latestLen != addrs1.len + addrs2.len:
+      updated.clear()
+      await updated.wait()
+    check autorelay.reservedRelayAddresses() ==
+      {rel1.peerId: addrs1, rel2.peerId: addrs2}.toTable()
 
     await switchClient.disconnect(rel1.peerId)
     checkUntilTimeout:
