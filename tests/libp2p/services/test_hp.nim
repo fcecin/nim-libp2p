@@ -801,8 +801,8 @@ suite "Hole Punching":
     check net.openConns() == (relayed: 1, direct: 1)
 
     mayClose = true
-    checkUntilTimeout:
-      net.openConns() == (relayed: 0, direct: 1)
+    await hp.waitUpgrades()
+    check net.openConns() == (relayed: 0, direct: 1)
 
   asyncTest "shouldCloseRelay delays the close for a limited time":
     var checks = 0
