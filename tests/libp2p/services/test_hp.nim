@@ -705,9 +705,10 @@ suite "Hole Punching":
     await net.connectOverRelay()
 
     let stream = await net.private.startPunch(net.public)
-    checkUntilTimeout:
-      log.attempts ==
-        @[(HPUpgradeRole.Receiver, HPUpgradeMethod.Punch, HPUpgradeOutcome.Skipped)]
+    await log.waitAttempts(1)
+    await hp.waitUpgrades()
+    check log.attempts ==
+      @[(HPUpgradeRole.Receiver, HPUpgradeMethod.Punch, HPUpgradeOutcome.Skipped)]
     await stream.close()
 
   asyncTest "HPService ignores a hole punch of a peer with a direct connection":
