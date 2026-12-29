@@ -689,9 +689,17 @@ suite "Autorelay":
     check autorelay.getAddresses() == relay1MAs
 
     # The only slot is in use, thus the second relay waits.
+    let rel2HopSeen = newFuture[void]()
+    let protoBook = switchClient.peerStore[ProtoBook]
+    proc onProtoChanged(peerId: PeerId) {.gcsafe, raises: [].} =
+      if peerId == rel2.peerId and RelayV2HopCodec in protoBook[peerId]:
+        rel2HopSeen.completeOnce()
+
+    protoBook.addHandler(onProtoChanged)
+    defer:
+      protoBook.removeHandler(onProtoChanged)
     discard await rel2.startHop()
-    checkUntilTimeout:
-      RelayV2HopCodec in switchClient.peerStore[ProtoBook][rel2.peerId]
+    await rel2HopSeen
     check toSeq(autorelay.relayPeers.keys) == @[rel1.peerId]
 
     await rel1.stopHop(stoppedHop)
