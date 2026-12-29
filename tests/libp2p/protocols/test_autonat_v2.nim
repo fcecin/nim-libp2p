@@ -6,6 +6,7 @@
 import chronos, net, sequtils
 import
   ../../../libp2p/[
+    connmanager,
     switch,
     protocols/protocol,
     multiaddress,
@@ -245,6 +246,45 @@ suite "AutonatV2":
         ),
         addrs: Opt.some(src.peerAddrs[0]),
       )
+
+  asyncTest "each QUIC dial back uses a new port of the server":
+    let (src, dst, client) = await setupAutonat(
+      srcAddrs = @[QuicAutoAddress],
+      dstAddrs = @[QuicAutoAddress],
+      config = AutonatV2Config.new(allowPrivateAddresses = true),
+    )
+    defer:
+      await allFutures(src.stop(), dst.stop())
+
+    # `src` dialed the listen port of `dst`. A NAT of `src` lets that port in.
+    var dialBackSources = dst.peerAddrs
+    let handleDialBack = client.handler
+    client.handler = proc(
+        stream: Stream, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
+      check stream.observedAddr.get() notin dialBackSources
+      dialBackSources.add(stream.observedAddr.get())
+      await handleDialBack(stream, proto)
+
+    let settled = newAsyncEvent()
+    proc onDisconnected(
+        peerId: PeerId, event: ConnEvent
+    ) {.async: (raises: [CancelledError]).} =
+      if peerId == dst.peerId and src.connManager.connCount(dst.peerId) == 1:
+        settled.fire()
+
+    src.addConnEventHandler(onDisconnected, ConnEventKind.Disconnected)
+    defer:
+      src.removeConnEventHandler(onDisconnected, ConnEventKind.Disconnected)
+
+    for _ in 0 ..< 2:
+      let response = await client.sendDialRequest(dst.peerId, src.peerAddrs)
+      check response.reachability == Reachable
+    check dialBackSources.len == dst.peerAddrs.len + 2
+    while src.connManager.connCount(dst.peerId) != 1:
+      settled.clear()
+      await settled.wait()
+    check src.connManager.connCount(dst.peerId) == 1
 
   for transport in ["mplex", "yamux", "quic"]:
     for scenario in [
@@ -583,6 +623,28 @@ suite "AutonatV2":
     check response.oneof.dialResponse.dialStatus == DialStatus.EDialError
     checkUntilTimeout:
       src.connManager.connCount(dst.peerId) == 1
+
+  asyncTest "A dial back that times out leaves no socket open":
+    # The timeout is already in the past when the server starts the dial.
+    let (src, dst, client) = await setupAutonat(
+      srcAddrs = @[QuicAutoAddress],
+      dstAddrs = @[QuicAutoAddress],
+      config =
+        AutonatV2Config.new(allowPrivateAddresses = true, dialTimeout = 0.seconds),
+    )
+    defer:
+      await allFutures(src.stop(), dst.stop())
+
+    proc openUdpSockets(): uint64 =
+      let sockets = getTrackerCounter("datagram.transport")
+      sockets.opened - sockets.closed
+
+    let openSockets = openUdpSockets()
+    for _ in 0 ..< 3:
+      let response = await client.sendDialRequest(dst.peerId, src.peerAddrs)
+      check:
+        response.reachability == NotReachable
+        openUdpSockets() == openSockets
 
   asyncTest "Malformed dial data refuses the dial back":
     let (src, dst, client) = await setupAutonat(

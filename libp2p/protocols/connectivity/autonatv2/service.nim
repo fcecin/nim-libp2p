@@ -27,6 +27,8 @@ type
     enableAddressMapper: bool
     enableDialableCandidates: bool
     negativeQuorum: int
+    skipPinholePeers: bool
+    skipLanPeers: bool
 
   AutonatV2Service* = ref object of Service
     reachabilityObservers*: ReachabilityObservers
@@ -48,13 +50,26 @@ proc new*(
     enableAddressMapper = true,
     enableDialableCandidates = false,
     negativeQuorum: Positive = DefaultNegativeQuorum,
+    skipPinholePeers: bool = false,
+    skipLanPeers: bool = true,
 ): T =
   ## `negativeQuorum` distinct negative replies are required to mark an address unreachable.
+  ## A peer with a pinhole can dial back through an open connection.
+  ## For QUIC, this means any peer with a QUIC connection.
+  ## For TCP, this means a peer dialed from the listen port while unreachable.
+  ## By default, the verifier asks pinhole peers only when no other peer is available.
+  ## A server that dials back from a new socket gives a correct result there too.
+  ## `skipPinholePeers` strictly excludes pinhole peers.
+  ## A node with only pinhole peers cannot verify its address when it is true.
+  ## `skipLanPeers` skips peers without a public IP when verifying a public address.
+  ## Set `skipLanPeers` to false on a private network to verify a public address.
   T(
     scheduleInterval: scheduleInterval,
     enableAddressMapper: enableAddressMapper,
     enableDialableCandidates: enableDialableCandidates,
     negativeQuorum: negativeQuorum,
+    skipPinholePeers: skipPinholePeers,
+    skipLanPeers: skipLanPeers,
   )
 
 proc new*(
@@ -87,7 +102,11 @@ proc addressMapper(
 proc configure(self: AutonatV2Service, switch: Switch) =
   self.addressManager = switch.addressManager
   self.verifier = AutonatV2Verifier.new(
-    switch, self.client, negativeQuorum = self.config.negativeQuorum
+    switch,
+    self.client,
+    negativeQuorum = self.config.negativeQuorum,
+    skipPinholePeers = self.config.skipPinholePeers,
+    skipLanPeers = self.config.skipLanPeers,
   )
 
   self.addressMapper = proc(
