@@ -704,6 +704,31 @@ suite "Advertiser - removeProvidedService":
       disco.rtManager.hasService(sid2)
       disco.advertiser.running.len() == 1
 
+  asyncTest "cancels the registrations of the removed service":
+    let disco = setupServiceDiscoveryNode(
+      discoConfig = ServiceDiscoveryConfig.new(safetyParam = 0.0)
+    )
+    # The registrar reads nothing, so the registration stays in flight.
+    let stream = FaultStream.new(onWrite = Fault.Hang)
+    disco.switch = FaultSwitch.new(disco.switch, stream)
+    defer:
+      await stream.close()
+
+    let service = makeServiceInfo()
+    let registrar = PeerId.random()
+    check disco.rtable.insert(registrar)
+    disco.switch.peerStore[AddressBook][registrar] = @[makeMultiAddress("127.0.0.1")]
+    check disco.addProvidedService(service).isOk()
+    await stream.hung.wait()
+    let registrations = disco.advertiser.running.toSeq().mapIt(it.fut)
+
+    await disco.removeProvidedService(service.id)
+    disco.dropCachedAds() # the local registrar holds the self-ad
+
+    check:
+      registrations.len == 1
+      registrations.allIt(it.cancelled())
+
   asyncTest "cancels the service bootstrap future once the table is gone":
     let disco = setupServiceDiscoveryNode(
       discoConfig = ServiceDiscoveryConfig.new(safetyParam = 0.0)
