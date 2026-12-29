@@ -1531,8 +1531,11 @@ suite "Hole Punching":
       discard await stream.receive(MsgType.Connect)
       await stream.send(MsgType.Sync, @[])
       # The service resets the stream, because this peer does not close it.
-      while not hp.dcutr.canAcceptIncoming(net.private.peerId):
-        await sleepAsync(5.millis)
+      await allFutures(stream.join(), hp.waitUpgrades())
+      await yieldTurn()
+      expect LPStreamResetError:
+        discard await stream.readLp(1024)
+      check hp.dcutr.canAcceptIncoming(net.private.peerId)
     await allFutures(streams.mapIt(it.close()))
 
   asyncTest "HPService refuses a second hole punch of a peer during the cooldown":
