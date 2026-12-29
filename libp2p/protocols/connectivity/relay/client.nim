@@ -374,6 +374,7 @@ proc new*(
     maxCircuitPerPeer: int = MaxCircuitPerPeer,
     msgSize: int = RelayClientMsgSize,
     circuitRelayV1: bool = false,
+    hopReadTimeout: chronos.Duration = DefaultHopReadTimeout,
 ): T =
   let cl = T(
     canHop: canHop,
@@ -384,6 +385,7 @@ proc new*(
     maxCircuitPerPeer: maxCircuitPerPeer,
     msgSize: msgSize,
     isCircuitRelayV1: circuitRelayV1,
+    hopReadTimeout: hopReadTimeout,
   )
   proc dispatch(
       stream: Stream, proto: ProtoCodec
