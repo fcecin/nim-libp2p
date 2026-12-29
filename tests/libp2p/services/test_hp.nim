@@ -689,10 +689,10 @@ suite "Hole Punching":
       if sendsSync:
         await stream.send(MsgType.Sync, @[])
       await stream.close()
-      checkUntilTimeout:
-        log.attempts.len == 1
+      await hp.waitUpgrades()
+      check:
         hp.upgrades.len == 0
-      check log.attempts == @[(HPUpgradeRole.Receiver, HPUpgradeMethod.Punch, outcome)]
+        log.attempts == @[(HPUpgradeRole.Receiver, HPUpgradeMethod.Punch, outcome)]
 
   asyncTest "HPService without a public address skips a hole punch that it serves":
     let
