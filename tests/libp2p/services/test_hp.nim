@@ -1080,12 +1080,22 @@ suite "Hole Punching":
       hp.config.relayCloseGrace = ZeroDuration
       await hp.start(switch)
 
+    let connChanged = newAsyncEvent()
+    for kind in [ConnEventKind.Connected, ConnEventKind.Disconnected]:
+      net.private.connManager.addConnEventHandler(
+        proc(peerId: PeerId, event: ConnEvent) {.async: (raises: [CancelledError]).} =
+          connChanged.fire(),
+        kind,
+      )
     await allFuturesRaising(
       net.connectOverRelay(net.public, net.private),
       net.connectOverRelay(net.private, net.public),
     )
-    checkUntilTimeout:
-      net.openConns() == (relayed: 0, direct: 1)
+    while net.openConns() != (relayed: 0, direct: 1):
+      connChanged.clear()
+      await connChanged.wait()
+    await allFutures(services[0].waitUpgrades(), services[1].waitUpgrades())
+    check net.openConns() == (relayed: 0, direct: 1)
 
   asyncTest "HPService serves one hole punch of a peer at a time":
     let
