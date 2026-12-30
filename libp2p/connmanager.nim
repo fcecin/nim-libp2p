@@ -357,8 +357,9 @@ proc triggerConnEvent*(
   var connEvents = newSeqOfCap[Future[void]](c.connEvents[event.kind].len)
   var outcome = "completed"
   try:
-    for h in c.connEvents[event.kind]:
-      connEvents.add(h(peerId, event))
+    for h in toSeq(c.connEvents[event.kind]):
+      if h in c.connEvents[event.kind]:
+        connEvents.add(h(peerId, event))
 
     checkFutures(await allFinished(connEvents))
   except CancelledError as exc:
@@ -419,8 +420,9 @@ proc triggerPeerEvents*(
   try:
     trace "Peer event callbacks started", peerId, event = $event.kind
 
-    for h in c.peerEvents[event.kind]:
-      peerEvents.add(h(peerId, event))
+    for h in toSeq(c.peerEvents[event.kind]):
+      if h in c.peerEvents[event.kind]:
+        peerEvents.add(h(peerId, event))
 
     checkFutures(await allFinished(peerEvents))
   except CancelledError as exc:
@@ -519,18 +521,32 @@ proc onClose(c: ConnManager, mux: Muxer) {.async: (raises: []).} =
       peerId, ConnEvent(kind: ConnEventKind.Disconnected)
     )
 
-proc selectMuxer*(c: ConnManager, peerId: PeerId, dir: Direction): Muxer =
-  ## Select a connection for the provided peer and direction
-  return c.muxerStore.selectMuxer(peerId, dir)
+proc selectMuxer*(
+    c: ConnManager, peerId: PeerId, dir: Direction, skipUpgrading = false
+): Muxer =
+  ## Select an open connection for the provided peer and direction.
+  ## A direct connection comes before a relayed one.
+  ## In each of these groups, a newer connection comes before an older one.
+  ## `skipUpgrading` leaves out a connection that its own upgrade can still close.
+  return c.muxerStore.selectMuxer(peerId, dir, skipUpgrading)
 
-proc selectMuxer*(c: ConnManager, peerId: PeerId): Muxer =
-  ## Select a connection for the provided peer, giving priority to outgoing connections.
-  var mux = c.selectMuxer(peerId, Direction.Out)
-  if mux.isNil:
-    mux = c.selectMuxer(peerId, Direction.In)
-  if mux.isNil:
+proc selectMuxer*(c: ConnManager, peerId: PeerId, skipUpgrading = false): Muxer =
+  ## Select an open connection for the provided peer.
+  ## A direct connection comes before a relayed one.
+  ## In each of these groups, an outgoing connection comes before an incoming one.
+  ## `skipUpgrading` leaves out a connection that its own upgrade can still close.
+  var relayed: Muxer
+  for dir in [Direction.Out, Direction.In]:
+    let mux = c.selectMuxer(peerId, dir, skipUpgrading)
+    if mux.isNil:
+      continue
+    if not mux.connection.isRelayed():
+      return mux
+    if relayed.isNil:
+      relayed = mux
+  if relayed.isNil:
     trace "Connection not found", peerId
-  return mux
+  return relayed
 
 proc triggerTrim*(c: ConnManager) {.gcsafe, raises: [].}
 

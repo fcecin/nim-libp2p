@@ -20,7 +20,6 @@ import
   ../../../protocols/protocol,
   ../../../errors,
   ../../../utils/heartbeat,
-  ../../../utils/future,
   ../../../signed_envelope
 
 # TODO:3628
@@ -31,7 +30,7 @@ import
 # * Better reservation management ie find a way to re-reserve when the end is nigh
 
 import std/times
-export chronicles
+export chronicles, connection.isRelayed
 
 const
   RelayMsgSize* = 4096
@@ -42,6 +41,8 @@ const
   DefaultHeartbeatSleepTime* = 1
   MaxCircuit* = 128
   MaxCircuitPerPeer* = 16
+  DefaultHopReadTimeout* = chronos.seconds(10)
+    ## Maximum time for each step of a hop request before the bridge starts.
 
 logScope:
   topics = "libp2p relay"
@@ -55,8 +56,10 @@ type
 type Relay* = ref object of LPProtocol
   switch*: Switch
   peerCount: CountTable[PeerId]
+  activeHops: seq[FutureBase] # the hop handlers that `shutdown` must cancel
 
   # number of reservation (relayv2) + number of connection (relayv1)
+  # It also limits the number of active circuits (relayv2).
   maxCircuit*: int
 
   maxCircuitPerPeer*: int
@@ -65,13 +68,32 @@ type Relay* = ref object of LPProtocol
   isCircuitRelayV1*: bool
   streamCount: int
   # RelayV2
+  activeCircuits: int ## Circuits that the relay opens or bridges, at most `maxCircuit`.
   rsvp: Table[PeerId, DateTime]
   reservationLoop: Future[void]
+  onLeftHandler: PeerEventHandler
+  onDisconnectedHandler: ConnEventHandler
   reservationTTL*: times.Duration
   heartbeatSleepTime*: uint32
   limit*: Limit
+  hopReadTimeout*: chronos.Duration
+    ## Limits the first read, the dial of the destination and the stop handshake.
+    ## A value of zero or less gives `DefaultHopReadTimeout`.
+
+proc trackHop[F: FutureBase](r: Relay, hop: F): F =
+  ## Keep `hop` in `activeHops` until it finishes.
+  if not hop.finished():
+    r.activeHops.add(hop)
+    hop.addCallback(
+      proc(_: pointer) {.gcsafe, raises: [].} =
+        r.activeHops.keepItIf(it != FutureBase(hop))
+    )
+  hop
 
 # Relay V2
+
+func effectiveHopReadTimeout(r: Relay): chronos.Duration =
+  if r.hopReadTimeout > ZeroDuration: r.hopReadTimeout else: DefaultHopReadTimeout
 
 proc createReserveResponse(
     r: Relay, pid: PeerId, expire: DateTime
@@ -96,13 +118,11 @@ proc createReserveResponse(
     )
   return ok(msg)
 
-proc isRelayed*(stream: Stream): bool =
-  var wrappedConn = stream
-  while not isNil(wrappedConn):
-    if wrappedConn of RelayConnection:
-      return true
-    wrappedConn = wrappedConn.getWrapped()
-  return false
+func hasReservation*(r: Relay, peerId: PeerId): bool =
+  ## Returns `true` if `peerId` has a v2 reservation on this relay.
+  ## The relay uses the same condition for connect requests to `peerId`.
+  ## An expired reservation stays active until the next cleanup (`heartbeatSleepTime`).
+  peerId in r.rsvp
 
 proc handleReserve(
     r: Relay, stream: Stream
@@ -133,10 +153,28 @@ proc handleReserve(
       trace "error signing the voucher", pid
       return
 
+  # After the `Left` event of a peer, only the TTL removes its reservation.
+  if not r.switch.isNil() and not r.switch.isConnected(pid):
+    libp2p_relay_reservation_attempts.inc(labelValues = ["not_connected"])
+    trace "Reservation refused, peer is not connected", peerId = pid
+    await stream.reset()
+    return
+
   r.rsvp[pid] = expire
   libp2p_relay_reservations_active.set(r.rsvp.len.int64)
   libp2p_relay_reservation_attempts.inc(labelValues = ["success"])
   await stream.writeLp(encode(msg))
+
+proc sendConnectionFailed(
+    r: Relay, stream: Stream
+) {.async: (raises: [CancelledError, LPStreamError]).} =
+  ## Resets a stream that does not accept the status in time.
+  ## Without this limit, a source that does not read keeps its circuit slot.
+  try:
+    await sendHopStatus(stream, ConnectionFailed).wait(r.effectiveHopReadTimeout())
+  except AsyncTimeoutError:
+    trace "Hop status write timed out", peerId = stream.peerId
+    await stream.reset()
 
 proc handleConnect(
     r: Relay, srcStream: Stream, msg: HopMessage
@@ -154,10 +192,22 @@ proc handleConnect(
       await sendHopStatus(srcStream, MalformedMessage)
       return
     src = srcStream.peerId
+  if src == dst:
+    libp2p_relay_connections.inc(labelValues = ["permission_denied"])
+    trace "refusing self relay connection", peerId = src
+    await sendHopStatus(srcStream, PermissionDenied)
+    return
   if dst notin r.rsvp:
     libp2p_relay_connections.inc(labelValues = ["no_reservation"])
     trace "refusing connection, no reservation", src, dst
     await sendHopStatus(srcStream, NoReservation)
+    return
+
+  if r.activeCircuits >= r.maxCircuit:
+    libp2p_relay_connections.inc(labelValues = ["limit"])
+    trace "too many active circuits",
+      src, dst, active = r.activeCircuits, max = r.maxCircuit
+    await sendHopStatus(srcStream, ResourceLimitExceeded)
     return
 
   r.peerCount.inc(src)
@@ -173,15 +223,22 @@ proc handleConnect(
     await sendHopStatus(srcStream, ResourceLimitExceeded)
     return
 
+  # There is no `await` between the limit checks and this line.
+  # A circuit that waits for its destination thus counts against `maxCircuit`.
+  r.activeCircuits.inc()
+  defer:
+    r.activeCircuits.dec()
+
+  let timeout = r.effectiveHopReadTimeout()
   let dstStream =
     try:
-      await r.switch.dial(dst, RelayV2StopCodec)
+      await r.switch.dial(dst, RelayV2StopCodec).wait(timeout)
     except CancelledError as exc:
       raise exc
-    except DialFailedError as exc:
+    except DialFailedError, AsyncTimeoutError:
       libp2p_relay_connections.inc(labelValues = ["dial_failed"])
-      trace "error opening relay stream", err = exc.msg, dst
-      await sendHopStatus(srcStream, ConnectionFailed)
+      trace "error opening relay stream", err = getCurrentExceptionMsg(), dst
+      await r.sendConnectionFailed(srcStream)
       return
   defer:
     await dstStream.close()
@@ -204,14 +261,17 @@ proc handleConnect(
       encode(HopMessage(msgType: Opt.some(HopMessageType.Status), status: Opt.some(Ok)))
     )
 
+  # After a failed handshake, a close can wait for a destination that does not answer.
   try:
-    await sendStopMsg()
+    await sendStopMsg().wait(timeout)
   except CancelledError as exc:
+    await dstStream.reset()
     raise exc
   except CatchableError as exc:
     libp2p_relay_connections.inc(labelValues = ["stop_failed"])
     trace "error sending stop message", err = exc.msg
-    await sendHopStatus(srcStream, ConnectionFailed)
+    await dstStream.reset()
+    await r.sendConnectionFailed(srcStream)
     return
 
   trace "relaying connection", src, dst
@@ -232,12 +292,21 @@ proc handleConnect(
       await dstRelayConn.close()
   await bridge(srcRelayConn, dstRelayConn)
 
-proc handleHopStreamV2*(
+proc serveHopStreamV2(
     r: Relay, stream: Stream
 ) {.async: (raises: [CancelledError, LPStreamError]).} =
-  let msg = HopMessage.decode(await stream.readLp(r.msgSize)).valueOr:
-    await sendHopStatus(stream, MalformedMessage)
-    return
+  let
+    timeout = r.effectiveHopReadTimeout()
+    request =
+      try:
+        await stream.readLp(r.msgSize).wait(timeout)
+      except AsyncTimeoutError:
+        trace "Hop message read timed out", peerId = stream.peerId, timeout
+        await stream.reset()
+        return
+    msg = HopMessage.decode(request).valueOr:
+      await sendHopStatus(stream, MalformedMessage)
+      return
   trace "relayv2 handle stream", hopMsg = msg
 
   if msg.msgType.isNone:
@@ -254,11 +323,20 @@ proc handleHopStreamV2*(
     trace "Unexpected relayv2 handshake", msgType = msg.msgType
     await sendHopStatus(stream, MalformedMessage)
 
+proc handleHopStreamV2*(
+    r: Relay, stream: Stream
+): Future[void] {.async: (raises: [CancelledError, LPStreamError], raw: true).} =
+  ## Serve one hop stream until it ends or until the relay stops.
+  r.trackHop(r.serveHopStreamV2(stream))
+
 # Relay V1
 
-proc handleHop*(
+proc serveHopV1(
     r: Relay, srcStream: Stream, msg: RelayMessage
 ) {.async: (raises: [CancelledError]).} =
+  if not r.started:
+    await sendStatus(srcStream, StatusV1.HopCantSpeakRelay)
+    return
   r.streamCount.inc()
   defer:
     r.streamCount.dec()
@@ -340,9 +418,18 @@ proc handleHop*(
   trace "relaying connection", src, dst
   await bridge(srcStream, dstStream)
 
+proc handleHop*(
+    r: Relay, srcStream: Stream, msg: RelayMessage
+): Future[void] {.async: (raises: [CancelledError], raw: true).} =
+  ## Serve one hop request until it ends or until the relay stops.
+  r.trackHop(r.serveHopV1(srcStream, msg))
+
 proc handleStreamV1(
     r: Relay, stream: Stream
 ) {.async: (raises: [CancelledError, LPStreamError]).} =
+  if not r.started:
+    await sendStatus(stream, StatusV1.HopCantSpeakRelay)
+    return
   let msg = RelayMessage.decode(await stream.readLp(r.msgSize)).valueOr:
     await sendStatus(stream, StatusV1.MalformedMessage)
     return
@@ -363,14 +450,48 @@ proc handleStreamV1(
     trace "Unexpected relay handshake", msgType = msg.msgType
     await sendStatus(stream, StatusV1.MalformedMessage)
 
+proc dropReservation(r: Relay, peerId: PeerId) =
+  if not r.started or r.switch.isConnected(peerId):
+    return
+  r.rsvp.del(peerId)
+  libp2p_relay_reservations_active.set(r.rsvp.len.int64)
+
+proc registerDisconnectedHandler(r: Relay) =
+  if r.switch.isNil() or not r.onDisconnectedHandler.isNil():
+    return
+
+  # `Left` runs synchronously inside `dropPeer` before it returns.
+  r.onLeftHandler = proc(
+      peerId: PeerId, event: PeerEvent
+  ) {.async: (raises: [CancelledError]).} =
+    r.dropReservation(peerId)
+  r.switch.addPeerEventHandler(r.onLeftHandler, PeerEventKind.Left)
+
+  # A peer can reserve and disconnect before `Joined`, and then it gets no `Left`.
+  # `Disconnected` comes for each connection, and the peer can have another one.
+  r.onDisconnectedHandler = proc(
+      peerId: PeerId, event: ConnEvent
+  ) {.async: (raises: [CancelledError]).} =
+    r.dropReservation(peerId)
+  r.switch.addConnEventHandler(r.onDisconnectedHandler, ConnEventKind.Disconnected)
+
+proc unregisterDisconnectedHandler(r: Relay) =
+  if r.switch.isNil():
+    return
+  if not r.onLeftHandler.isNil():
+    r.switch.removePeerEventHandler(r.onLeftHandler, PeerEventKind.Left)
+    r.onLeftHandler = nil
+  if not r.onDisconnectedHandler.isNil():
+    r.switch.removeConnEventHandler(r.onDisconnectedHandler, ConnEventKind.Disconnected)
+    r.onDisconnectedHandler = nil
+
 proc setup*(r: Relay, switch: Switch) =
+  r.unregisterDisconnectedHandler()
   r.switch = switch
-  r.switch.addPeerEventHandler(
-    proc(peerId: PeerId, event: PeerEvent) {.async: (raises: [CancelledError]).} =
-      r.rsvp.del(peerId)
-      libp2p_relay_reservations_active.set(r.rsvp.len.int64),
-    Left,
-  )
+  # The loop shows that `Relay.start` ran.
+  # A subclass can set `started` without that call.
+  if not r.reservationLoop.isNil():
+    r.registerDisconnectedHandler()
 
 func clampReservationTTL*(ttl: times.Duration): times.Duration =
   if ttl > MaxReservationTTL: MaxReservationTTL else: ttl
@@ -385,6 +506,7 @@ proc new*(
     maxCircuitPerPeer: int = MaxCircuitPerPeer,
     msgSize: int = RelayMsgSize,
     circuitRelayV1: bool = false,
+    hopReadTimeout: chronos.Duration = DefaultHopReadTimeout,
 ): T =
   let r = T(
     reservationTTL: clampReservationTTL(reservationTTL),
@@ -394,11 +516,15 @@ proc new*(
     maxCircuitPerPeer: maxCircuitPerPeer,
     msgSize: msgSize,
     isCircuitRelayV1: circuitRelayV1,
+    hopReadTimeout: hopReadTimeout,
   )
 
   proc handleStream(
       stream: Stream, proto: ProtoCodec
   ) {.async: (raises: [CancelledError]).} =
+    if not r.started:
+      await stream.reset()
+      return
     try:
       if proto == RelayV2HopCodec:
         await r.handleHopStreamV2(stream)
@@ -434,10 +560,11 @@ proc deletesReservation(r: Relay) {.async: (raises: [CancelledError]).} =
 
 method start*(r: Relay) {.async: (raises: [CancelledError]).} =
   if not r.reservationLoop.isNil():
-    warn "Starting relay twice"
+    debug "Relay is already started"
     return
   r.reservationLoop = r.deletesReservation()
   r.started = true
+  r.registerDisconnectedHandler() # a previous `stop` removed it
   info "Circuit relay service started", protocols = r.codecs
 
 proc shutdown(r: Relay) {.async: (raises: [CancelledError]).} =
@@ -447,7 +574,18 @@ proc shutdown(r: Relay) {.async: (raises: [CancelledError]).} =
   r.started = false
   r.rsvp.clear()
   libp2p_relay_reservations_active.set(0)
-  await (move r.reservationLoop).cancelAndWait()
+
+  # Take the list, so that a second `stop` does not cancel the cleanup of a handler.
+  let hops = move r.activeHops
+  await noCancel allFutures(
+    hops.mapIt(it.cancelAndWait()) & (move r.reservationLoop).cancelAndWait()
+  )
+
+  # A `Disconnected` handler can call `stop` while the switch iterates its handlers.
+  # So this removal comes after the wait.
+  # A `start` during the wait keeps the handler.
+  if not r.started:
+    r.unregisterDisconnectedHandler()
 
 method stop*(r: Relay) {.async: (raises: []).} =
   await noCancel r.shutdown()

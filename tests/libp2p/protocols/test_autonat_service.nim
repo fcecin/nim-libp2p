@@ -852,3 +852,36 @@ suite "Autonat Service":
     await sleepAsync(250.milliseconds)
 
     await allFuturesRaising(stopAutonatSwitch(switch1, autonatService), switch2.stop())
+
+  asyncTest "skipPinholePeers skips peers dialed from the listen port":
+    privateAccess(AutonatService)
+    let
+      stub = AutonatClientStub.new(expectedDials = 1)
+      autonatService = AutonatService.new(
+        stub, rng(), askNewConnectedPeers = true, skipPinholePeers = true
+      )
+      switch1 = createSwitch()
+      pinholePeer = createSwitch()
+      directPeer = createSwitch()
+    await allFuturesRaising(
+      startAutonatSwitch(switch1, autonatService),
+      pinholePeer.start(),
+      directPeer.start(),
+    )
+    defer:
+      await allFuturesRaising(
+        stopAutonatSwitch(switch1, autonatService),
+        pinholePeer.stop(),
+        directPeer.stop(),
+      )
+
+    # TCP dials from its listen port while the node is not reachable.
+    switch1.transports[0].networkReachability = NotReachable
+    await switch1.connect(pinholePeer)
+    await allFutures(autonatService.askPeerFuts)
+    check not stub.finished.finished()
+
+    switch1.transports[0].networkReachability = Unknown
+    await switch1.connect(directPeer)
+    await stub.finished
+    check stub.finished.finished()

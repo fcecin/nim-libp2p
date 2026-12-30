@@ -153,7 +153,9 @@ proc timeoutMonitor(s: Connection) {.async: (raises: []).} =
       return
 
 method getWrapped*(s: Connection): Connection {.base, gcsafe.} =
-  raiseAssert("[Connection.getWrapped] abstract method not implemented!")
+  ## Returns the connection that `s` wraps, or nil if it wraps no connection.
+  ## Each type that wraps a connection must override this method.
+  nil
 
 proc getUnderlying*(s: Connection): Connection =
   ## Returns the innermost connection, stopping at a nil or self wrapper.
@@ -164,6 +166,23 @@ proc getUnderlying*(s: Connection): Connection =
       break
     conn = wrapped
   conn
+
+method isRelayConnection*(s: Connection): bool {.base, gcsafe.} =
+  ## Returns true when `s` itself is a circuit relay connection.
+  false
+
+proc isRelayed*(s: Connection): bool {.gcsafe.} =
+  ## Returns true when `s` or any wrapped connection goes through a circuit relay.
+  ## The search stops at a nil or self wrapper, as in `getUnderlying`.
+  var conn = s
+  while not conn.isNil():
+    if conn.isRelayConnection():
+      return true
+    let wrapped = conn.getWrapped()
+    if wrapped == conn:
+      break
+    conn = wrapped
+  false
 
 when defined(libp2p_agents_metrics):
   proc setShortAgent*(s: Connection, shortAgent: string) =

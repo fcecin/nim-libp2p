@@ -3,12 +3,15 @@
 
 {.push raises: [].}
 
-import std/[deques, sequtils]
+import std/[deques, sequtils, sets]
 import chronos, metrics
 import ../../../switch
 import ../../../wire
 import client
 from types import NetworkReachability, AutonatUnreachableError
+from ../autonatv2/utils import
+  hasAnyPinhole, hasEnoughIncomingSlots, hasIncomingConn, hasRelayedConn,
+  isInLocalNetwork, voterGroup
 import ../../../utils/[future, heartbeat]
 import ../../../services/reachabilityobservers
 import ../../../crypto/crypto
@@ -44,6 +47,10 @@ type
     minConfidence: float
     dialTimeout: Duration
     enableAddressMapper: bool
+    skipLanPeers: bool
+    groupByIp: bool
+    skipRelayedPeers: bool
+    skipPinholePeers: bool
     configured: bool
     running: bool
 
@@ -64,7 +71,16 @@ proc new*(
     minConfidence: float = 0.3,
     dialTimeout = 30.seconds,
     enableAddressMapper = true,
+    skipLanPeers = false,
+    groupByIp = true,
+    skipRelayedPeers = true,
+    skipPinholePeers = false,
 ): T =
+  ## `skipLanPeers` skips peers dialed at addresses without a public IP.
+  ## `groupByIp` counts one answer per public IP group in each scheduled check.
+  ## A host with many peer IDs therefore has one vote.
+  ## `skipRelayedPeers` skips peers connected through a circuit relay.
+  ## `skipPinholePeers` skips peers that can dial back through a NAT pinhole.
   return T(
     reachabilityObservers: ReachabilityObservers.new(),
     scheduleInterval: scheduleInterval,
@@ -79,14 +95,11 @@ proc new*(
     minConfidence: minConfidence,
     dialTimeout: dialTimeout,
     enableAddressMapper: enableAddressMapper,
+    skipLanPeers: skipLanPeers,
+    groupByIp: groupByIp,
+    skipRelayedPeers: skipRelayedPeers,
+    skipPinholePeers: skipPinholePeers,
   )
-
-proc hasEnoughIncomingSlots(switch: Switch): bool =
-  # we leave some margin instead of comparing to 0 as a peer could connect to us while we are asking for the dial back
-  return switch.connManager.availableSlots(In) >= 2
-
-proc doesPeerHaveIncomingConn(switch: Switch, peerId: PeerId): bool =
-  return switch.connManager.selectMuxer(peerId, In) != nil
 
 proc handleAnswer(
     self: AutonatService, ans: NetworkReachability
@@ -135,7 +148,19 @@ proc askPeer(
   logScope:
     peerId = $peerId
 
-  if doesPeerHaveIncomingConn(switch, peerId):
+  if switch.hasIncomingConn(peerId):
+    return Unknown
+
+  if self.skipRelayedPeers and switch.hasRelayedConn(peerId):
+    trace "Peer is connected over a circuit relay, not asking peer"
+    return Unknown
+
+  if self.skipLanPeers and switch.isInLocalNetwork(peerId):
+    trace "Peer is in the local network, not asking peer"
+    return Unknown
+
+  if self.skipPinholePeers and switch.hasAnyPinhole(peerId):
+    trace "Peer can dial back through an open connection, not asking peer"
     return Unknown
 
   if not hasEnoughIncomingSlots(switch):
@@ -184,6 +209,7 @@ proc askConnectedPeers(
   var peers = switch.connectedPeers(Direction.Out)
   self.rng.shuffle(peers)
   var answersFromPeers = 0
+  var answeredGroups: HashSet[string]
   var attempted, reachable, unreachable, unknown: int
   var outcome = "cancelled"
   defer:
@@ -203,14 +229,21 @@ proc askConnectedPeers(
       trace "No incoming slots available, not asking peers",
         incomingSlotsAvailable = switch.connManager.availableSlots(In)
       break
+    # Read the group now, because the peer can disconnect before it answers.
+    let group = voterGroup(switch, peer)
+    if self.groupByIp and group in answeredGroups:
+      trace "A peer at the same IP answered, not asking peer", peerId = peer
+      continue
     attempted.inc()
     case await askPeer(self, switch, peer)
     of Reachable:
       reachable.inc()
       answersFromPeers.inc()
+      answeredGroups.incl(group)
     of NotReachable:
       unreachable.inc()
       answersFromPeers.inc()
+      answeredGroups.incl(group)
     of Unknown:
       unknown.inc()
   outcome =

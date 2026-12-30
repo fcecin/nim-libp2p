@@ -145,7 +145,9 @@ func new*(
 #########################
 
 proc notifyChangeHandlers(peerBook: BasePeerBook, peerId: PeerId) =
-  for handler in peerBook.changeHandlers:
+  # A handler can add or remove handlers, thus the loop uses a copy of the list.
+  # A `let` is not a copy with `--mm:refc`.
+  for handler in toSeq(peerBook.changeHandlers):
     handler(peerId)
 
 func `[]`*[T](peerBook: PeerBook[T], peerId: PeerId): T =
@@ -174,6 +176,11 @@ func contains*[T](peerBook: PeerBook[T], peerId: PeerId): bool =
 proc addHandler*[T](peerBook: PeerBook[T], handler: PeerBookChangeHandler) =
   ## Adds a callback that will be called everytime the book changes
   peerBook.changeHandlers.add(handler)
+
+proc removeHandler*[T](peerBook: PeerBook[T], handler: PeerBookChangeHandler) =
+  ## Removes a callback that `addHandler` added.
+  ## A notification that is in progress can call it one last time.
+  peerBook.changeHandlers.keepItIf(it != handler)
 
 func len*[T](peerBook: PeerBook[T]): int =
   peerBook.book.len
@@ -605,12 +612,13 @@ proc recordObservedAddress(
     peerId: PeerId,
     observedAddr: Opt[MultiAddress],
     direction: Opt[Direction],
+    recordOutbound: bool,
 ) =
   peerStore[LastSeenBook][peerId] = observedAddr
 
   # Update LastSeenOutboundBook only for outbound connections
   direction.ifValue(dir):
-    if dir == Direction.Out:
+    if dir == Direction.Out and recordOutbound:
       peerStore[LastSeenOutboundBook][peerId] = observedAddr
 
 proc updatePeerInfo*(
@@ -618,9 +626,11 @@ proc updatePeerInfo*(
     info: IdentifyInfo,
     observedAddr: Opt[MultiAddress] = Opt.none(MultiAddress),
     direction: Opt[Direction] = Opt.none(Direction),
+    recordOutbound = true,
 ) =
+  ## Without `recordOutbound`, `LastSeenOutboundBook` does not change.
   peerStore.updateIdentifyAddresses(info.peerId, info.addrs)
-  peerStore.recordObservedAddress(info.peerId, observedAddr, direction)
+  peerStore.recordObservedAddress(info.peerId, observedAddr, direction, recordOutbound)
 
   info.pubkey.ifValue(pubkey):
     peerStore[KeyBook][info.peerId] = pubkey
@@ -663,7 +673,7 @@ when defined(libp2p_agents_metrics):
     if KnownLibP2PAgentsSeq.contains(shortAgent): shortAgent else: "unknown"
 
 proc identify*(
-    peerStore: PeerStore, muxer: Muxer, dir: Direction
+    peerStore: PeerStore, muxer: Muxer, dir: Direction, recordOutbound = true
 ) {.
     async: (
       raises: [
@@ -685,7 +695,7 @@ proc identify*(
       when defined(libp2p_agents_metrics):
         muxer.setShortAgent(classifyAgent(info.agentVersion))
 
-      peerStore.updatePeerInfo(info, stream.observedAddr, Opt.some(dir))
+      peerStore.updatePeerInfo(info, stream.observedAddr, Opt.some(dir), recordOutbound)
       # Full Identify is authoritative; only Identify Push may omit unchanged fields.
       if info.protos.len == 0:
         peerStore[ProtoBook][info.peerId] = @[]

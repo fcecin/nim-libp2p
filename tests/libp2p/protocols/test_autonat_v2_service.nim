@@ -3,6 +3,7 @@
 
 {.used.}
 
+import std/sequtils
 import chronos
 import
   ../../../libp2p/[
@@ -18,15 +19,17 @@ import
     protocols/connectivity/autonatv2/mockclient,
     utils/future,
   ]
-import ../../tools/[unittest, futures, crypto, multiaddress]
+import ../../tools/[unittest, futures, crypto, lifecycle, multiaddress, switch_builder]
 
 const VerifyInterval = 50.milliseconds
 
-proc createSwitch(minCount = DefaultObservedAddrMinCount, relay: Relay = nil): Switch =
+proc createSwitch(
+    minCount = DefaultObservedAddrMinCount, relay: Relay = nil, address = TcpAutoAddress
+): Switch =
   return SwitchBuilder
     .new()
     .withRng(rng())
-    .withAddresses(@[TcpWildcardAddress])
+    .withAddresses(@[address])
     .withWildcardResolver(false)
     .withTcpTransport()
     .withYamux()
@@ -70,6 +73,21 @@ method sendDialRequest(
 .} =
   await sleepAsync(self.delay)
   await procCall AutonatV2ClientMock(self).sendDialRequest(pid, testAddrs)
+
+type OpenRequestsClientMock = ref object of DelayedClientMock
+  open: int
+  mostOpen: int
+
+method sendDialRequest(
+    self: OpenRequestsClientMock, pid: PeerId, testAddrs: seq[MultiAddress]
+): Future[AutonatV2Response] {.
+    async: (raises: [AutonatV2Error, CancelledError, DialFailedError, LPStreamError])
+.} =
+  self.open.inc()
+  self.mostOpen = max(self.mostOpen, self.open)
+  defer:
+    self.open.dec()
+  await procCall DelayedClientMock(self).sendDialRequest(pid, testAddrs)
 
 proc newService(
     reachability: NetworkReachability,
@@ -137,7 +155,7 @@ suite "AutonatV2 Service":
       )
       relayClient = RelayClient.new()
       node = createSwitch(relay = relayClient)
-      peer = createSwitch(relay = Relay.new())
+      peer = createSwitch(relay = Relay.new(), address = TcpAutoAddress)
       autoRelay = AutoRelayService.new(1, relayClient, onReservation, rng())
       hp = HPService.new(nil, autoRelay, service.reachabilityObservers)
     await allFuturesRaising(startAutonatSwitch(node, service), peer.start())
@@ -372,6 +390,66 @@ suite "AutonatV2 Service":
     checkUntilTimeout:
       service.networkReachability == Reachable
 
+  asyncTest "a skipped peer is asked when the config turns its filter off":
+    proc isVerified(
+        address: MultiAddress,
+        config: AutonatV2ServiceConfig,
+        announced = newSeq[MultiAddress](),
+    ): Future[bool] {.async.} =
+      proc build(): Switch =
+        makeStandardSwitchBuilder(address)
+          .withWildcardResolver(false)
+          .withAddressManager(AddressManagerConfig(verifyInterval: VerifyInterval))
+          .withAutonatV2Server()
+          .build()
+
+      let
+        (service, client) = newService(Reachable, config = config)
+        switch = build()
+        peer = build()
+      if announced.len > 0:
+        switch.addressManager.addMapper(
+          proc(
+              listenAddrs: seq[MultiAddress]
+          ): Future[seq[MultiAddress]] {.async: (raises: [CancelledError]).} =
+            announced,
+          AddrSource.Announced,
+        )
+      await allFuturesRaising(startAutonatSwitch(switch, service), peer.start())
+      defer:
+        await allFuturesRaising(stopAutonatSwitch(switch, service), peer.stop())
+      await switch.connect(peer)
+
+      await sleepAsync(VerifyInterval * 4)
+      let verified = service.networkReachability == Reachable
+      check verified == (client.dials > 0)
+      return verified
+
+    let
+      public = @[ma("/ip4/1.2.3.4/tcp/4001")]
+      quicByDefault = isVerified(QuicAutoAddress, AutonatV2ServiceConfig.new())
+      quicWithFilter =
+        isVerified(QuicAutoAddress, AutonatV2ServiceConfig.new(skipPinholePeers = true))
+      lanByDefault =
+        isVerified(TcpWildcardAddress, AutonatV2ServiceConfig.new(), public)
+      lanWithoutFilter = isVerified(
+        TcpWildcardAddress, AutonatV2ServiceConfig.new(skipLanPeers = false), public
+      )
+      lanPrivateAddr = isVerified(TcpWildcardAddress, AutonatV2ServiceConfig.new())
+      lanPrivateWithoutFilter =
+        isVerified(TcpWildcardAddress, AutonatV2ServiceConfig.new(skipLanPeers = false))
+    await allFuturesRaising(
+      quicByDefault, quicWithFilter, lanByDefault, lanWithoutFilter, lanPrivateAddr,
+      lanPrivateWithoutFilter,
+    )
+    check:
+      quicByDefault.value()
+      not quicWithFilter.value()
+      not lanByDefault.value()
+      lanWithoutFilter.value()
+      not lanPrivateAddr.value()
+      lanPrivateWithoutFilter.value()
+
   asyncTest "a peer which dialed us triggers no verification":
     let
       (service, client) = newService(Reachable)
@@ -388,3 +466,81 @@ suite "AutonatV2 Service":
     check:
       client.dials == 0
       service.networkReachability == NetworkReachability.Unknown
+
+  asyncTest "a configured positive quorum of two waits for a second server":
+    let
+      (service, client) = newService(
+        Reachable,
+        config = AutonatV2ServiceConfig.new(negativeQuorum = 2, positiveQuorum = 2),
+      )
+      switch = createSwitch()
+      peer1 = createSwitch()
+      peer2 = createSwitch()
+      reachable = service.awaitReachability(Reachable)
+
+    await allFuturesRaising(
+      startAutonatSwitch(switch, service), peer1.start(), peer2.start()
+    )
+    defer:
+      await allFuturesRaising(
+        stopAutonatSwitch(switch, service), peer1.stop(), peer2.stop()
+      )
+
+    await switch.connect(peer1)
+    await sleepAsync(VerifyInterval * 4)
+    check:
+      # one server cannot decide, so it gets no request
+      client.dials == 0
+      service.networkReachability == NetworkReachability.Unknown
+
+    await switch.connect(peer2)
+    await reachable
+    check service.networkReachability == Reachable
+
+  asyncTest "without the IP groups two servers on one IP reach a quorum of two":
+    let
+      (service, _) = newService(
+        Reachable,
+        config = AutonatV2ServiceConfig.new(
+          negativeQuorum = 2, positiveQuorum = 2, groupByIp = false
+        ),
+      )
+      switch = createSwitch()
+      peers = @[createSwitch(), createSwitch()]
+      reachable = service.awaitReachability(Reachable)
+
+    startAndDeferStop(peers & switch)
+    for peer in peers:
+      await switch.connect(peer)
+      for muxer in switch.connManager.getConnections(peer.peerId).get():
+        muxer.connection.observedAddr = Opt.some(ma("/ip4/8.8.8.8/tcp/4040"))
+
+    await service.start(switch)
+    defer:
+      await service.stop(switch)
+    await reachable
+    check service.networkReachability == Reachable
+
+  asyncTest "the default service asks one server at a time while dial-backs succeed":
+    let
+      client = OpenRequestsClientMock(
+        delay: 1.milliseconds,
+        response: mockResponse(Reachable),
+        finished: newFuture[void](),
+      )
+      service = AutonatV2Service.new(client = client)
+      switch = createSwitch()
+      peers = newSeqWith(4, createSwitch())
+      reachable = service.awaitReachability(Reachable)
+
+    startAndDeferStop(peers & switch)
+    for peer in peers:
+      await switch.connect(peer)
+
+    await service.start(switch)
+    defer:
+      await service.stop(switch)
+    await reachable
+    check:
+      service.networkReachability == Reachable
+      client.mostOpen == 1

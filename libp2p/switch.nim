@@ -30,7 +30,7 @@ import
   dialer,
   address_manager,
   observedaddrmanager,
-  utils/future,
+  utils/[future, ipaddr],
   crypto/rng
 
 export
@@ -41,6 +41,8 @@ logScope:
   topics = "libp2p switch"
 
 const
+  RelayedUpgradeSource = "relayed"
+    ## The one source of all relayed connections that have no observed IP.
   ConcurrentUpgrades* = 32
   MaxRejectedConnectionCloses = ConcurrentUpgrades
   UpgradeTimeout* = 30.seconds
@@ -417,12 +419,21 @@ proc setAdvertised*(
   s.setAdvertised(ProtoCodec(codec), advertised)
 
 proc upgrader(
-    switch: Switch, trans: Transport, conn: RawConn, observer: string
+    switch: Switch,
+    trans: Transport,
+    conn: RawConn,
+    observer: string,
+    upgraded: ref bool,
 ) {.async: (raises: [CancelledError, UpgradeError]).} =
   try:
     let muxed = await trans.upgrade(conn, Opt.none(PeerId)).wait(IncomingUpgradeTimeout)
+    # On a failure this stays true, because `upgradeMonitor` then closes `conn`.
+    muxed.upgrading = true
     (await switch.connManager.storeMuxer(muxed)).onErrorRaise(UpgradeError)
     await switch.peerStore.identify(muxed, conn.transportDir)
+    # Publish before `Identified` handlers run so dials from handlers reuse `muxed`.
+    upgraded[] = true
+    muxed.upgrading = false
     await switch.connManager.triggerPeerEvents(
       muxed.connection.peerId,
       PeerEvent(kind: PeerEventKind.Identified, initiator: false),
@@ -443,12 +454,11 @@ proc upgrader(
 proc upgradeMonitor(
     switch: Switch, trans: Transport, conn: RawConn, observer: string
 ) {.async: (raises: []).} =
-  var upgradeSuccessful = false
+  let upgraded = new(bool)
   let deadlineFut = sleepAsync(UpgradeTimeout)
   try:
-    await switch.upgrader(trans, conn, observer).wait(deadlineFut)
+    await switch.upgrader(trans, conn, observer, upgraded).wait(deadlineFut)
     trace "Incoming connection upgrade completed", conn
-    upgradeSuccessful = true
   except CancelledError:
     trace "Incoming connection upgrade canceled", conn
   except AsyncTimeoutError:
@@ -459,7 +469,7 @@ proc upgradeMonitor(
     libp2p_failed_upgrades_incoming.inc()
   finally:
     deadlineFut.cancelSoon()
-    if (not upgradeSuccessful) and (not isNil(conn)):
+    if (not upgraded[]) and (not isNil(conn)):
       await conn.close()
 
 proc accept(s: Switch, transport: Transport) {.async: (raises: []).} =
@@ -479,13 +489,13 @@ proc accept(s: Switch, transport: Transport) {.async: (raises: []).} =
       var observer = ""
       conn.observedAddr.ifValue(address):
         address.getIp().ifValue(ip):
-          case ip.family
-          of IpAddressFamily.IPv4:
-            observer = $ip.address_v4
-          of IpAddressFamily.IPv6:
-            # Rotating addresses within an IPv6 /56 must not bypass admission.
-            observer = $ip.address_v6[0 .. 6]
-      # Without an IP, only the global pending budget applies.
+          # Group IPv4 addresses and IPv6 /56 prefixes (including mapped IPv4).
+          observer = ip.networkGroup()
+      # A relayed connection has no IP of its remote peer.
+      # One shared budget keeps relayed handshakes from using all pending slots.
+      if observer.len == 0 and conn.isRelayed():
+        observer = RelayedUpgradeSource
+      # Without a source, only the global pending budget applies.
       let slot =
         if s.pendingUpgrades >= pendingLimit or (
           observer.len > 0 and

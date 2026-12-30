@@ -102,6 +102,21 @@ proc dial*(
 ): Future[RawConn] {.gcsafe.} =
   self.dial("", address, peerId)
 
+method dialEphemeral*(
+    self: Transport,
+    hostname: string,
+    address: MultiAddress,
+    peerId: Opt[PeerId] = Opt.none(PeerId),
+): Future[RawConn] {.
+    base, gcsafe, async: (raises: [TransportError, CancelledError], raw: true)
+.} =
+  ## Dials a peer from a socket that no other connection uses.
+  ## A reachability probe needs such a socket. The NAT of the peer lets a probe in
+  ## when the peer already sends packets to the socket of the probe.
+  ## By default this is `dial`, because most transports open one socket for each dial.
+  ## A transport that shares a socket between connections must override this method.
+  self.dial(hostname, address, peerId)
+
 method upgrade*(
     self: Transport, conn: RawConn, peerId: Opt[PeerId]
 ): Future[Muxer] {.base, async: (raises: [CancelledError, LPError], raw: true).} =

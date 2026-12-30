@@ -62,6 +62,8 @@ type FailingDialTransport* = ref object of MemoryTransport
   ## Records what a dial reaches the transport with, and refuses each address.
   dialedAddrs*: seq[MultiAddress]
   dialedHosts*: seq[string]
+  ephemeralAddrs*: seq[MultiAddress]
+    ## the part of `dialedAddrs` that asked for a new socket
   handlesAny: bool ## handle every address, not only the memory ones
 
 proc new*(
@@ -89,6 +91,17 @@ method dial*(
   self.dialedAddrs.add(ma)
   self.dialedHosts.add(hostname)
   raise newException(MemoryTransportError, "stub dial always fails")
+
+method dialEphemeral*(
+    self: FailingDialTransport,
+    hostname: string,
+    ma: MultiAddress,
+    peerId: Opt[PeerId] = Opt.none(PeerId),
+): Future[RawConn] {.
+    async: (raises: [transport.TransportError, CancelledError], raw: true)
+.} =
+  self.ephemeralAddrs.add(ma)
+  self.dial(hostname, ma, peerId)
 
 type ScriptedDialTransport* = ref object of MemoryTransport
   ## Handles the `handled` addresses: a dial of a `failing` one fails, any other stalls.

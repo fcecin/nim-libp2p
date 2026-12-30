@@ -3,55 +3,105 @@
 
 {.used.}
 
-import bearssl, chronos, std/[importutils, tables, times], stew/byteutils
+import
+  bearssl,
+  chronos,
+  std/[importutils, sequtils, sets, strutils, tables, times],
+  stew/byteutils
 import
   ../../../libp2p/[
     builders,
+    connmanager,
+    dialer,
     switch,
+    muxers/yamux/yamux,
     protocols/connectivity/relay/relay,
     protocols/connectivity/relay/messages,
     protocols/connectivity/relay/utils,
     protocols/connectivity/relay/client,
     protocols/connectivity/relay/rconn,
+    protocols/connectivity/relay/relay_metrics,
     signed_envelope,
     peerid,
+    stream/bridgestream,
+    stream/bufferstream,
   ]
-import ../../tools/[unittest, crypto, switch_builder, multiaddress, bufferstream]
+import
+  ../../tools/[
+    unittest, crypto, futures, switch_builder, multiaddress, bufferstream, lifecycle,
+    metrics_utils,
+  ]
+import ../../stubs/relaystub
 
 proc createSwitch(r: Relay = nil, useYamux: bool = false): Switch =
-  var builder = makeStandardSwitchBuilder(TcpWildcardAddress).withCircuitRelay(r)
+  let builder =
+    if useYamux:
+      # `makeStandardSwitchBuilder` adds mplex first, so peers do not select yamux.
+      SwitchBuilder
+        .new()
+        .withRng(rng())
+        .withNoise()
+        .withAddress(TcpWildcardAddress)
+        .withTcpTransport()
+        .withYamux()
+    else:
+      makeStandardSwitchBuilder(TcpWildcardAddress)
 
-  if useYamux:
-    builder = builder.withYamux()
-
-  return builder.build()
+  return builder.withCircuitRelay(r).build()
 
 const
   AbcTestCodec = ProtoCodec("/abctest")
   BcaTestCodec = ProtoCodec("/bcatest")
   CabTestCodec = ProtoCodec("/cabtest")
 
-proc createMockRelay(expire: uint64): Switch =
-  let
-    mockRelay = createSwitch()
-    hop = new LPProtocol
-  hop.codec = RelayV2HopCodec
-  hop.handler = proc(
-      stream: Stream, proto: ProtoCodec
-  ) {.async: (raises: [CancelledError]).} =
-    defer:
-      await stream.close()
-    try:
-      discard await stream.readLp(RelayMsgSize)
-      let reply = HopMessage(
-        msgType: Opt.some(HopMessageType.Status),
-        reservation: Opt.some(Reservation(expire: Opt.some(expire))),
-        status: Opt.some(StatusV2.Ok),
+proc writeReserve(stream: Stream) {.async.} =
+  await stream.writeLp(encode(HopMessage(msgType: Opt.some(HopMessageType.Reserve))))
+
+proc writeConnect(stream: Stream, dst: PeerId) {.async.} =
+  await stream.writeLp(
+    encode(
+      HopMessage(
+        msgType: Opt.some(HopMessageType.Connect),
+        peer: Opt.some(Peer(peerId: Opt.some(dst))),
       )
-      await stream.writeLp(encode(reply))
-    except LPStreamError:
-      raiseAssert "mock relay failed to answer RESERVE"
-  mockRelay.mount(hop)
+    )
+  )
+
+proc readHopStatus(stream: Stream): Future[Opt[StatusV2]] {.async.} =
+  HopMessage.decode(await stream.readLp(RelayMsgSize)).get().status
+
+proc startHop(relay: Relay, src: PeerId): tuple[client: Stream, handled: Future[void]] =
+  ## Gives the relay a hop stream from `src`.
+  ## `handled` completes when the relay releases the circuit.
+  let (client, server) = bridgedConnections()
+  server.peerId = src
+  (Stream(client), Future[void](relay.handleHopStreamV2(server)))
+
+type StalledDialer = ref object of Dialer
+
+method dial(
+    self: StalledDialer, peerId: PeerId, protos: seq[ProtoCodec]
+): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
+  await waitForCancellation()
+  raise newException(DialFailedError, "stalled dial")
+
+proc createStalledRelay(dst: PeerId): Relay =
+  ## `dst` has a reservation, but a dial to it does not complete.
+  privateAccess(Relay)
+  let
+    relay = Relay.new(hopReadTimeout = 100.millis)
+    switch = createSwitch(relay)
+  relay.setup(switch)
+  switch.dialer = StalledDialer()
+  relay.rsvp[dst] = now().utc + initDuration(hours = 1)
+  relay
+
+proc createMockRelay(expire: uint64): Switch =
+  let mockRelay = createSwitch()
+  proc ownAddrs(): seq[MultiAddress] =
+    mockRelay.peerInfo.fullAddrs().get()
+
+  mockRelay.mount(HopStub.new(ownAddrs, expire))
   mockRelay
 
 proc tryReserveOnMockRelay(
@@ -71,6 +121,29 @@ suite "Circuit Relay V2":
     check:
       Relay.new().codecs == @[RelayV2HopCodec]
       Relay.new(circuitRelayV1 = true).codecs == @[RelayV1Codec]
+
+  test "RelayClient serves v1 only when v1 is enabled":
+    check:
+      RelayClient.new().codecs == @[RelayV2StopCodec]
+      RelayClient.new(canHop = true).codecs == @[RelayV2HopCodec, RelayV2StopCodec]
+      RelayClient.new(circuitRelayV1 = true).codecs == @[RelayV1Codec, RelayV2StopCodec]
+      RelayClient.new(canHop = true, circuitRelayV1 = true).codecs ==
+        @[RelayV1Codec, RelayV2HopCodec, RelayV2StopCodec]
+
+  asyncTest "RelayClient that cannot hop serves no v2 hop stream":
+    let
+      cl = RelayClient.new()
+      src = createSwitch()
+    cl.codecs.add(RelayV2HopCodec)
+    let dst = createSwitch(cl)
+    await allFutures(src.start(), dst.start())
+
+    let stream = await src.dial(dst, RelayV2HopCodec)
+    await stream.writeLp(encode(HopMessage(msgType: Opt.some(HopMessageType.Reserve))))
+    expect LPStreamError:
+      discard await stream.readLp(RelayMsgSize)
+    await stream.close()
+    await allFutures(src.stop(), dst.stop())
 
   test "Relay clamps the reservation TTL to MaxReservationTTL":
     let ttl = MaxReservationTTL + initDuration(hours = 1)
@@ -165,6 +238,82 @@ suite "Circuit Relay V2":
         not conn.closed()
       await conn.close()
 
+  suite "Hop read timeout":
+    asyncTeardown:
+      checkTrackers()
+
+    asyncTest "timeout covers the full message":
+      let
+        relay = Relay.new(hopReadTimeout = 100.millis)
+        (client, server) = bridgedConnections()
+        handled = relay.handleHopStreamV2(server)
+
+      # This length prefix has no message after it.
+      await client.write(@[byte 2])
+      await handled
+
+      check server.wasResetLocally()
+
+    asyncTest "timeout of zero or less gives the default":
+      for timeout in [ZeroDuration, chronos.seconds(-1)]:
+        checkpoint "hopReadTimeout " & $timeout
+        let
+          relay = Relay.new(hopReadTimeout = timeout)
+          (client, server) = bridgedConnections()
+          handled = relay.handleHopStreamV2(server)
+        check await handled.isBlockedAfter(50.millis)
+
+        # A relay that is not started reads the message and refuses it.
+        await client.writeReserve()
+        await handled
+        let reply = HopMessage.decode(await client.readLp(RelayMsgSize)).get()
+        check:
+          reply.status == StatusV2.ReservationRefused
+          not server.wasResetLocally()
+        await client.close()
+
+    asyncTest "timeout covers the dial of the destination":
+      privateAccess(Relay)
+      let
+        dst = PeerId.random()
+        relay = createStalledRelay(dst)
+        failuresBefore = metricValue(libp2p_relay_connections, ["dial_failed"])
+        hop = relay.startHop(PeerId.random())
+
+      await hop.client.writeConnect(dst)
+      check (await hop.client.readHopStatus()) == StatusV2.ConnectionFailed
+      await hop.handled
+      check:
+        metricValue(libp2p_relay_connections, ["dial_failed"]) == failuresBefore + 1
+        relay.activeCircuits == 0
+      await hop.client.close()
+
+    asyncTest "timeout covers a source that does not read the failure":
+      privateAccess(Relay)
+      let
+        dst = PeerId.random()
+        relay = createStalledRelay(dst)
+        server = TestBufferStream.new(
+          proc(
+              data: sink(seq[byte])
+          ) {.async: (raises: [CancelledError, LPStreamError]).} =
+            await waitForCancellation()
+        )
+        request = encode(
+          HopMessage(
+            msgType: Opt.some(HopMessageType.Connect),
+            peer: Opt.some(Peer(peerId: Opt.some(dst))),
+          )
+        )
+      server.peerId = PeerId.random()
+      let handled = relay.handleHopStreamV2(server)
+      await server.pushData(@[byte request.len] & request)
+
+      await handled.wait(chronos.timer.seconds(5))
+      check:
+        server.wasResetLocally()
+        relay.activeCircuits == 0
+
   suite "Voucher":
     test "Reject signed vouchers with missing required fields":
       let
@@ -215,6 +364,48 @@ suite "Circuit Relay V2":
           EnvelopeError.init(EnvelopeFieldMissing, "reservingPeerId")
         SignedVoucher.decode(missingExpiration).error ==
           EnvelopeError.init(EnvelopeFieldMissing, "expiration")
+
+  suite "Reservation gauge":
+    asyncTeardown:
+      checkTrackers()
+
+    asyncTest "RelayClient without hop keeps the value of a co-located Relay":
+      let
+        # With a short heartbeat, this relay can correct the gauge before the checks.
+        relay = Relay.new(heartbeatSleepTime = 3600)
+        client = RelayClient.new(canHop = false, heartbeatSleepTime = 1)
+        rel = createSwitch(client)
+        holderClient = RelayClient.new()
+        holder = createSwitch(holderClient)
+      relay.setup(rel)
+      rel.mount(relay)
+      startAndDeferStop(@[rel, holder])
+
+      discard await holderClient.reserve(rel.peerId, rel.peerAddrs)
+      check:
+        client.started
+        metricValue(libp2p_relay_reservations_active) == 1
+
+      # No event shows that the client does not write, so wait for its next heartbeat.
+      await sleepAsync(client.heartbeatSleepTime.seconds + 500.millis) #nolint
+      check metricValue(libp2p_relay_reservations_active) == 1
+
+      await client.stop()
+      check:
+        not client.started
+        metricValue(libp2p_relay_reservations_active) == 1
+
+    asyncTest "RelayClient with hop sets the number of its active reservations":
+      privateAccess(Relay)
+      let client = RelayClient.new(canHop = true)
+      client.rsvp[PeerId.random()] = now().utc - initDuration(seconds = 1)
+      client.rsvp[PeerId.random()] = now().utc + initDuration(hours = 1)
+
+      await client.start()
+      check metricValue(libp2p_relay_reservations_active) == 1
+
+      await client.stop()
+      check metricValue(libp2p_relay_reservations_active) == 0
 
   suite "Reservation":
     asyncTeardown:
@@ -305,6 +496,29 @@ suite "Circuit Relay V2":
       expect ReservationError:
         discard await cl2.reserve(rel.peerId, rel.peerAddrs)
 
+    asyncTest "Reserve that the relay reads after the peer left adds no reservation":
+      privateAccess(Relay)
+      let
+        refusalsBefore =
+          metricValue(libp2p_relay_reservation_attempts, ["not_connected"])
+        (client, server) = bridgedConnections()
+      server.peerId = src1.peerId
+      let handled = rv2.handleHopStreamV2(server)
+
+      await rel.disconnect(src1)
+      check:
+        not rel.isConnected(src1)
+        rv2.rsvp.len == 0
+
+      await client.writeReserve()
+      await handled
+      check:
+        rv2.rsvp.len == 0
+        metricValue(libp2p_relay_reservations_active) == 0
+        metricValue(libp2p_relay_reservation_attempts, ["not_connected"]) ==
+          refusalsBefore + 1
+        server.wasResetLocally()
+
     asyncTest "tryReserve returns a refused reservation as an error":
       let res = await cl2.tryReserve(rel.peerId, rel.peerAddrs)
       check:
@@ -358,6 +572,16 @@ suite "Circuit Relay V2":
         rsvp.limitDuration == ldur
         rsvp.limitData == ldata
 
+    asyncTest "Restarted relay releases the reservation of a peer that disconnects":
+      await rv2.stop()
+      await rv2.start()
+      discard await cl1.reserve(rel.peerId, rel.peerAddrs)
+
+      await rel.disconnect(src1)
+
+      # `maxCircuit` is 1, so the relay refuses `cl2` while it keeps `cl1`.
+      discard await cl2.reserve(rel.peerId, rel.peerAddrs)
+
     asyncTest "Reservation ttl expires":
       await sleepAsync(chronos.timer.seconds(ttl + 1))
       rsvp = await cl1.reserve(rel.peerId, rel.peerAddrs)
@@ -366,6 +590,30 @@ suite "Circuit Relay V2":
         rsvp.expire.int64.fromUnix.utc in range
         rsvp.limitDuration == ldur
         rsvp.limitData == ldata
+
+    asyncTest "hasReservation follows a reservation until disconnect or stop":
+      check:
+        rv2.hasReservation(src1.peerId)
+        not rv2.hasReservation(src2.peerId)
+
+      await rel.disconnect(src1)
+      check not rv2.hasReservation(src1.peerId)
+
+      discard await cl2.reserve(rel.peerId, rel.peerAddrs)
+      check rv2.hasReservation(src2.peerId)
+
+      await rv2.stop()
+      check not rv2.hasReservation(src2.peerId)
+
+    asyncTest "hasReservation keeps an expired reservation until the next cleanup":
+      privateAccess(Relay)
+      let holder = src1.peerId
+      rv2.rsvp[holder] = now().utc - 1.seconds
+
+      check rv2.hasReservation(holder)
+      # No event signals reservation cleanup, so wait for the next heartbeat.
+      await sleepAsync(rv2.heartbeatSleepTime.seconds + 500.millis) #nolint
+      check not rv2.hasReservation(holder)
 
     asyncTest "Connect to a circuit address without a destination peer id fails":
       let circuit = MultiAddress
@@ -396,6 +644,589 @@ suite "Circuit Relay V2":
         rsvp.limitData == ldata
       expect ReservationError:
         discard await cl1.reserve(src2.peerId, addrs)
+
+  suite "Disconnected handler":
+    asyncTeardown:
+      checkTrackers()
+
+    # All the relays of a process write the same gauge, and a `RelayClient` is a relay.
+    # So the peers here have no client, and a relay has no second heartbeat in a test.
+    const heartbeat = 3600'u32
+
+    proc reserveOn(peer, rel: Switch) {.async.} =
+      let stream = await peer.dial(rel, RelayV2HopCodec)
+      await stream.writeLp(
+        encode(HopMessage(msgType: Opt.some(HopMessageType.Reserve)))
+      )
+      let reply = HopMessage.decode(await stream.readLp(RelayMsgSize)).get()
+      await stream.close()
+      check reply.status == StatusV2.Ok
+
+    proc disconnectedHandlers(s: Switch): int =
+      privateAccess(ConnManager)
+      s.connManager.connEvents[ConnEventKind.Disconnected].len
+
+    proc nextDisconnect(s: Switch, peerId: PeerId): Future[void] =
+      ## Completes at the next `Disconnected` of `peerId`.
+      ## The relay handler came first and does not wait, so its work is complete then.
+      let done = newFuture[void]("nextDisconnect")
+      proc onDisconnected(
+          id: PeerId, event: ConnEvent
+      ) {.async: (raises: [CancelledError]).} =
+        if id == peerId and not done.finished():
+          done.complete()
+
+      s.addConnEventHandler(onDisconnected, ConnEventKind.Disconnected)
+      done
+
+    asyncTest "Stopped relay does not overwrite the gauge of an active relay":
+      let
+        active = Relay.new(heartbeatSleepTime = heartbeat)
+        stopped = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(active)
+        holder = createSwitch()
+        leaver = createSwitch()
+      stopped.setup(rel)
+      startAndDeferStop(@[rel, holder, leaver])
+      await stopped.start()
+      await stopped.stop()
+
+      for peer in [holder, leaver]:
+        await peer.connect(rel)
+        await peer.reserveOn(rel)
+      check metricValue(libp2p_relay_reservations_active) == 2
+
+      let left = rel.nextDisconnect(leaver.peerId)
+      await rel.disconnect(leaver)
+      await left
+      check metricValue(libp2p_relay_reservations_active) == 1
+
+    asyncTest "Reservation stays until the last connection of the peer closes":
+      privateAccess(Relay)
+      privateAccess(ConnManager)
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(relay)
+        holder = createSwitch()
+      for s in [rel, holder]:
+        s.connManager.maxConnsPerPeer = 2
+      startAndDeferStop(@[rel, holder])
+
+      let secondStored = newFuture[void]("secondStored")
+      proc onConnected(
+          peerId: PeerId, event: ConnEvent
+      ) {.async: (raises: [CancelledError]).} =
+        if rel.connManager.connCount(peerId) == 2 and not secondStored.finished():
+          secondStored.complete()
+
+      rel.addConnEventHandler(onConnected, ConnEventKind.Connected)
+      await holder.connect(rel)
+      await holder.connect(
+        rel.peerId, rel.peerAddrs, forceDial = true, reuseConnection = false
+      )
+      await secondStored
+      await holder.reserveOn(rel)
+
+      let muxers = rel.connManager.getConnections(holder.peerId).get()
+      check muxers.len == 2
+
+      let firstClosed = rel.nextDisconnect(holder.peerId)
+      await muxers[0].connection.close()
+      await firstClosed
+      check:
+        rel.isConnected(holder.peerId)
+        holder.peerId in relay.rsvp
+        metricValue(libp2p_relay_reservations_active) == 1
+
+      let lastClosed = rel.nextDisconnect(holder.peerId)
+      await muxers[1].connection.close()
+      await lastClosed
+      check:
+        not rel.isConnected(holder.peerId)
+        holder.peerId notin relay.rsvp
+        metricValue(libp2p_relay_reservations_active) == 0
+
+    asyncTest "Peer that disconnects before Joined loses its reservation":
+      privateAccess(Relay)
+      privateAccess(ConnManager)
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(relay)
+        leaver = createSwitch()
+        gate = newFuture[void]("gate")
+
+      # `Joined` comes after the `Connected` handlers, so this handler delays it.
+      proc holdJoined(
+          peerId: PeerId, event: ConnEvent
+      ) {.async: (raises: [CancelledError]).} =
+        try:
+          await gate
+        except CancelledError as exc:
+          raise exc
+        except CatchableError:
+          raiseAssert "the gate does not fail"
+
+      rel.addConnEventHandler(holdJoined, ConnEventKind.Connected)
+      startAndDeferStop(@[rel, leaver])
+      defer:
+        gate.complete()
+      await leaver.connect(rel)
+      await leaver.reserveOn(rel)
+      check:
+        leaver.peerId in relay.rsvp
+        leaver.peerId notin rel.connManager.joinedPeers
+
+      let left = rel.nextDisconnect(leaver.peerId)
+      await rel.disconnect(leaver)
+      await left
+      check:
+        leaver.peerId notin rel.connManager.joinedPeers
+        leaver.peerId notin relay.rsvp
+        metricValue(libp2p_relay_reservations_active) == 0
+
+    asyncTest "Stop removes the handler of each fresh relay from the switch":
+      let
+        rel = createSwitch()
+        before = rel.disconnectedHandlers()
+      for _ in 0 ..< 3:
+        let relay = Relay.new(heartbeatSleepTime = heartbeat)
+        relay.setup(rel)
+        await relay.start()
+        check rel.disconnectedHandlers() == before + 1
+        await relay.stop()
+        check rel.disconnectedHandlers() == before
+
+    asyncTest "Setup of a running relay moves the handler to the new switch":
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        first = createSwitch()
+        second = createSwitch()
+        before = first.disconnectedHandlers()
+      check second.disconnectedHandlers() == before
+
+      await relay.start()
+      relay.setup(first)
+      check first.disconnectedHandlers() == before + 1
+
+      relay.setup(second)
+      check:
+        first.disconnectedHandlers() == before
+        second.disconnectedHandlers() == before + 1
+
+      await relay.stop()
+      check second.disconnectedHandlers() == before
+
+    asyncTest "Setup adds no handler when the reservation loop does not run":
+      let
+        relay = RelayClient.new()
+        rel = createSwitch()
+        before = rel.disconnectedHandlers()
+      # A client that only sets `started` does not run the loop of the relay.
+      relay.started = true
+      relay.setup(rel)
+      check rel.disconnectedHandlers() == before
+
+    asyncTest "Start during a pending stop keeps one handler":
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch()
+        before = rel.disconnectedHandlers()
+      relay.setup(rel)
+      await relay.start()
+
+      let stopping = relay.stop()
+      check not stopping.finished()
+      await relay.start()
+      await stopping
+      check rel.disconnectedHandlers() == before + 1
+
+      await relay.stop()
+      check rel.disconnectedHandlers() == before
+
+    asyncTest "Handler of a peer that disconnects can stop the relay":
+      const otherReservations = 5
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch()
+        leaver = createSwitch()
+        stopped = newFuture[void]("stopped")
+
+      proc stopRelay(
+          peerId: PeerId, event: ConnEvent
+      ) {.async: (raises: [CancelledError]).} =
+        let stopping = relay.stop()
+        # The handler of `relay` comes next, and it must not change this value.
+        libp2p_relay_reservations_active.set(otherReservations)
+        await stopping
+        stopped.complete()
+
+      rel.addConnEventHandler(stopRelay, ConnEventKind.Disconnected)
+      startAndDeferStop(@[rel, leaver])
+      let before = rel.disconnectedHandlers()
+      relay.setup(rel)
+      await relay.start()
+      await leaver.connect(rel)
+
+      await rel.disconnect(leaver)
+      await stopped
+      check:
+        not relay.started
+        rel.disconnectedHandlers() == before
+        metricValue(libp2p_relay_reservations_active) == otherReservations
+
+  suite "Stop with active hops":
+    asyncTeardown:
+      checkTrackers()
+
+    const heartbeat = 3600'u32
+
+    proc mountDst(dst: Switch, codec: ProtoCodec, reply: seq[byte]): Future[void] =
+      ## Mount a destination that sends `reply` and holds the stream until it ends.
+      ## An empty `reply` keeps the relay in the handshake.
+      ## The result completes when the request of the relay arrives.
+      let
+        requested = newFuture[void]("requested")
+        proto = new LPProtocol
+      proto.codec = codec
+      proto.handler = proc(
+          stream: Stream, proto: ProtoCodec
+      ) {.async: (raises: [CancelledError]).} =
+        defer:
+          await stream.close()
+        try:
+          discard await stream.readLp(RelayMsgSize)
+          requested.complete()
+          if reply.len > 0:
+            await stream.writeLp(reply)
+          discard await stream.readLp(RelayMsgSize)
+        except LPStreamError:
+          discard # the relay closed the stream
+      dst.mount(proto)
+      requested
+
+    proc connectRequest(dst: Switch): seq[byte] =
+      encode(
+        HopMessage(
+          msgType: Opt.some(HopMessageType.Connect),
+          peer: Opt.some(Peer(peerId: Opt.some(dst.peerId))),
+        )
+      )
+
+    proc checkStopEndsHop(relay: Relay, srcStream: Stream) {.async.} =
+      privateAccess(Relay)
+      check relay.activeHops.len == 1
+      let hop = relay.activeHops[0]
+      check not hop.finished()
+
+      await relay.stop()
+      check:
+        hop.cancelled()
+        relay.activeHops.len == 0
+        relay.streamCount == 0
+        metricValue(libp2p_relay_circuits_active) == 0
+      for count in relay.peerCount.values:
+        check count == 0
+
+      expect LPStreamError:
+        discard await srcStream.readLp(RelayMsgSize)
+
+    asyncTest "Stop cancels a v2 circuit and waits for its handler":
+      privateAccess(Relay)
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(relay)
+        src = createSwitch()
+        dst = createSwitch()
+      discard dst.mountDst(
+        RelayV2StopCodec,
+        encode(
+          StopMessage(
+            msgType: Opt.some(StopMessageType.Status), status: Opt.some(StatusV2.Ok)
+          )
+        ),
+      )
+      startAndDeferStop(@[rel, src, dst])
+      await src.connect(rel)
+      await dst.connect(rel)
+      relay.rsvp[dst.peerId] = now().utc + 1.hours
+
+      let stream = await src.dial(rel, RelayV2HopCodec)
+      defer:
+        await stream.close()
+      await stream.writeLp(connectRequest(dst))
+      let reply = HopMessage.decode(await stream.readLp(RelayMsgSize)).get()
+      check:
+        reply.status == StatusV2.Ok
+        metricValue(libp2p_relay_circuits_active) == 1
+
+      await relay.checkStopEndsHop(stream)
+
+    asyncTest "Stop cancels a v2 handshake that waits for the destination":
+      privateAccess(Relay)
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat)
+        rel = createSwitch(relay)
+        src = createSwitch()
+        dst = createSwitch()
+        requested = dst.mountDst(RelayV2StopCodec, @[])
+      startAndDeferStop(@[rel, src, dst])
+      await src.connect(rel)
+      await dst.connect(rel)
+      relay.rsvp[dst.peerId] = now().utc + 1.hours
+
+      let stream = await src.dial(rel, RelayV2HopCodec)
+      defer:
+        await stream.close()
+      await stream.writeLp(connectRequest(dst))
+      await requested
+
+      await relay.checkStopEndsHop(stream)
+
+    asyncTest "Stop cancels a v1 circuit and waits for its handler":
+      let
+        relay = Relay.new(heartbeatSleepTime = heartbeat, circuitRelayV1 = true)
+        rel = createSwitch(relay)
+        src = createSwitch()
+        dst = createSwitch()
+      discard dst.mountDst(
+        RelayV1Codec,
+        encode(
+          RelayMessage(
+            msgType: Opt.some(RelayType.Status), status: Opt.some(StatusV1.Success)
+          )
+        ),
+      )
+      startAndDeferStop(@[rel, src, dst])
+      await src.connect(rel)
+      await dst.connect(rel)
+
+      let stream = await src.dial(rel, RelayV1Codec)
+      defer:
+        await stream.close()
+      await stream.writeLp(
+        encode(
+          RelayMessage(
+            msgType: Opt.some(RelayType.Hop),
+            srcPeer: Opt.some(RelayPeer(peerId: src.peerId, addrs: src.peerAddrs)),
+            dstPeer: Opt.some(RelayPeer(peerId: dst.peerId, addrs: dst.peerAddrs)),
+          )
+        )
+      )
+      let reply = RelayMessage.decode(await stream.readLp(RelayMsgSize)).get()
+      check reply.status == StatusV1.Success
+
+      await relay.checkStopEndsHop(stream)
+
+  suite "Reservation addresses":
+    asyncTeardown:
+      checkTrackers()
+
+    const
+      PublicAddrs = [
+        "/ip4/8.8.8.8/tcp/4001", "/ip4/8.8.8.8/udp/4001/quic-v1",
+        "/ip6/2606:4700:4700::1111/tcp/4001/ws", "/dns4/relay.example.org/tcp/443/wss",
+      ]
+      PrivateAddrs = [
+        "/ip4/127.0.0.1/tcp/4001", "/ip4/10.0.0.7/udp/4001/quic-v1",
+        "/ip4/192.168.1.5/tcp/4001", "/ip4/169.254.1.1/tcp/4001", "/ip6/::1/tcp/4001",
+        "/ip6/fe80::1/tcp/4001", "/ip6/fd00::1/tcp/4001",
+        "/ip6/::ffff:192.168.1.5/tcp/4001",
+      ]
+
+    proc addrsOf(relay: PeerId, addrs: openArray[string]): seq[MultiAddress] =
+      ## `addrs` in the form that `Relay` gives them in a reservation.
+      addrs.mapIt(ma(it & "/p2p/" & $relay))
+
+    proc unusableAddrsOf(relay: PeerId): seq[MultiAddress] =
+      let
+        address = "/ip4/8.8.8.8/tcp/4001"
+        relayPart = "/p2p/" & $relay
+        otherPart = "/p2p/" & $PeerId.random()
+      @[
+        ma(address), # no peer ID
+        ma(address & otherPart), # the peer ID of a different peer
+        ma(address & otherPart & relayPart), # two different peer IDs
+        ma(address & relayPart & "/p2p-circuit"), # a circuit over the relay
+        ma(address & otherPart & "/p2p-circuit" & relayPart), # a circuit to the relay
+        ma(address & "/p2p-circuit" & relayPart), # a circuit over an unknown relay
+        ma(address & relayPart & "/ws"), # a transport after the peer ID
+        ma(relayPart), # no network address
+      ]
+
+    test "filterReservationAddrs keeps only direct addresses of the relay":
+      let
+        relay = PeerId.random()
+        direct = relay.addrsOf(PrivateAddrs) & relay.addrsOf(PublicAddrs)
+        unusable = relay.unusableAddrsOf()
+
+      for address in unusable:
+        checkpoint $address
+        check filterReservationAddrs([address], relay).len == 0
+      check filterReservationAddrs(unusable & direct, relay) == direct
+
+    test "filterReservationAddrs keeps only public addresses of a public relay":
+      let
+        relay = PeerId.random()
+        public = relay.addrsOf(PublicAddrs)
+        private = relay.addrsOf(PrivateAddrs)
+
+      check filterReservationAddrs(private & public, relay, publicRelayOnly = true) ==
+        public
+
+    test "filterReservationAddrs rejects an address that is not a usable transport":
+      let
+        relay = PeerId.random()
+        relayPart = ma("/p2p/" & $relay)
+        networks = [
+          "/dns4/a",
+          "/dns4/a/tcp/0",
+          "/dns4/a/udp/4001",
+          "/dns4/a/udp/0/quic-v1",
+          "/dns4/a/ipfs/" & $PeerId.random(),
+          "/dns4/a/tcp/4001/ipfs/" & $PeerId.random(),
+          "/dnsaddr/a",
+          "/dnsaddr/a/tcp/4001",
+          "/ip4/1.2.3.4/tcp/0",
+          "/ip4/1.2.3.4/udp/4001",
+          "/ip4/1.2.3.4/tcp/4001/tcp/0",
+          "/ip4/1.2.3.4/tcp/4001/p2p/" & $relay,
+          "/ip4/0.0.0.0/tcp/4001",
+          "/ip6/::/tcp/4001",
+          "/ip6/::ffff:0.0.0.0/tcp/4001",
+          "/unix/foo",
+          "/memorytransport/foo",
+        ]
+      for network in networks:
+        checkpoint network
+        # In text, a path such as `/unix/x` includes all the parts after it.
+        let address = ma(network).concat(relayPart).tryGet()
+        for publicRelayOnly in [false, true]:
+          check filterReservationAddrs([address], relay, publicRelayOnly).len == 0
+
+    test "filterReservationAddrs rejects a non-global IP address of a public relay":
+      let relay = PeerId.random()
+      for ip in [
+        "/ip4/224.0.0.1", "/ip4/240.0.0.1", "/ip6/ff02::1", "/ip6/fec0::1",
+        "/ip6/2002:808:808::1", "/ip6/64:ff9b::808:808", "/ip6/::808:808",
+        "/ip6/::ffff:10.0.0.1",
+      ]:
+        checkpoint ip
+        let addrs = relay.addrsOf([ip & "/tcp/4001"])
+        check filterReservationAddrs(addrs, relay, publicRelayOnly = true).len == 0
+
+    test "filterReservationAddrs rejects an address with no space for the circuit part":
+      let
+        relay = PeerId.random()
+        circuitPart = ma("/p2p-circuit")
+      proc withName(length: int): MaResult[MultiAddress] =
+        MultiAddress.init("/dns4/" & repeat('a', length) & "/tcp/4001/p2p/" & $relay)
+
+      # Find the longest name that gives a valid address.
+      var length = 1
+      while withName(length + 1).isOk():
+        inc length
+      let
+        longest = withName(length).tryGet()
+        shorter = withName(length - 8).tryGet()
+      check:
+        longest.concat(circuitPart).isErr()
+        filterReservationAddrs([longest, shorter], relay) == @[shorter]
+
+    test "filterReservationAddrs removes duplicates and limits the number of addresses":
+      let
+        relay = PeerId.random()
+        ports = toSeq(1 .. MaxReservationAddrs + 4)
+        unique = relay.addrsOf(ports.mapIt("/ip4/8.8.8.8/tcp/" & $it))
+      check:
+        filterReservationAddrs(unique[0 .. 1] & unique[0 .. 2], relay) == unique[0 .. 2]
+        filterReservationAddrs(unique & unique, relay) ==
+          unique[0 ..< MaxReservationAddrs]
+        # Duplicates and unusable addresses do not count toward the limit.
+        filterReservationAddrs(
+          newSeqWith(MaxReservationAddrs, unique[0]) & relay.unusableAddrsOf() & unique,
+          relay,
+        ) == unique[0 ..< MaxReservationAddrs]
+
+    asyncTest "Reserve keeps private addresses of a relay with a private IP address":
+      let
+        cl = RelayClient.new()
+        src = createSwitch(cl)
+        rel = createSwitch()
+        direct = rel.peerId.addrsOf(PrivateAddrs) & rel.peerId.addrsOf(PublicAddrs)
+        answer = rel.peerId.unusableAddrsOf() & direct
+      rel.mount(
+        HopStub.new(
+          proc(): seq[MultiAddress] =
+            answer
+        )
+      )
+      await allFutures(src.start(), rel.start())
+      defer:
+        await allFutures(src.stop(), rel.stop())
+
+      let rsvp = await cl.reserve(rel.peerId, rel.peerAddrs)
+      check rsvp.addrs == direct
+
+    asyncTest "Reserve keeps only public addresses of a relay with a public IP address":
+      let
+        cl = RelayClient.new()
+        src = createSwitch(cl)
+        rel = createSwitch()
+        public = rel.peerId.addrsOf(PublicAddrs)
+        private = rel.peerId.addrsOf(PrivateAddrs)
+      var answer: seq[MultiAddress]
+      rel.mount(
+        HopStub.new(
+          proc(): seq[MultiAddress] =
+            answer
+        )
+      )
+      await allFutures(src.start(), rel.start())
+      defer:
+        await allFutures(src.stop(), rel.stop())
+
+      await src.connect(rel)
+      # A new stream gets its observed address from the connection.
+      let conn = src.connManager.selectMuxer(rel.peerId).connection
+      for remote in ["/ip4/8.8.8.8/tcp/4001", "/ip6/::ffff:8.8.8.8/tcp/4001"]:
+        checkpoint remote
+        conn.observedAddr = Opt.some(ma(remote))
+        answer = private & public
+        let rsvp = await cl.reserve(rel.peerId)
+        check rsvp.addrs == public
+
+        answer = private
+        let refused = await cl.tryReserve(rel.peerId)
+        check refused.isOfError(ReservationFailedCause)
+
+      # Tor gives no observed address.
+      for remote in [Opt.some(ma("/ip4/192.168.1.5/tcp/4001")), Opt.none(MultiAddress)]:
+        checkpoint $remote
+        conn.observedAddr = remote
+        let rsvp = await cl.reserve(rel.peerId)
+        check rsvp.addrs == private
+
+    asyncTest "tryReserve returns a reservation without a usable address as an error":
+      let
+        cl = RelayClient.new()
+        src = createSwitch(cl)
+        rel = createSwitch()
+      var answer: seq[MultiAddress]
+      rel.mount(
+        HopStub.new(
+          proc(): seq[MultiAddress] =
+            answer
+        )
+      )
+      await allFutures(src.start(), rel.start())
+      defer:
+        await allFutures(src.stop(), rel.stop())
+
+      for addrs in [newSeq[MultiAddress](), rel.peerId.unusableAddrsOf()]:
+        checkpoint $addrs.len & " addresses"
+        answer = addrs
+        let res = await cl.tryReserve(rel.peerId, rel.peerAddrs)
+        check res.isOfError(ReservationFailedCause)
 
   for (useYamux, muxName) in [(false, "Mplex"), (true, "Yamux")]:
     let (useYamux, muxName) = (useYamux, muxName) # capture loop vars for the closures
@@ -429,6 +1260,31 @@ suite "Circuit Relay V2":
         src = createSwitch(srcCl, useYamux)
         dst = createSwitch(dstCl, useYamux)
         rel = createSwitch(nil, useYamux)
+
+      proc greet(
+          stream: Stream, proto: ProtoCodec
+      ) {.async: (raises: [CancelledError]).} =
+        try:
+          await stream.writeLp("hello")
+        except LPStreamError:
+          raiseAssert "LPStreamError while handling connection"
+        finally:
+          await stream.close()
+
+      proc startCircuit(): Future[MultiAddress] {.async.} =
+        ## Starts the switches and reserves a slot for `dst` on `rel`.
+        ## Returns the circuit address through `rel`.
+        proto.handler = greet
+        dst.mount(proto)
+        await rel.start()
+        await src.start()
+        await dst.start()
+        await src.connect(rel)
+        await dst.connect(rel)
+        rsvp = await dstCl.reserve(rel.peerId, rel.peerAddrs)
+        MultiAddress
+          .init($rel.peerAddrs[0] & "/p2p/" & $rel.peerId & "/p2p-circuit")
+          .get()
 
       asyncTest "Connection succeed":
         proto.handler = proc(
@@ -476,6 +1332,302 @@ suite "Circuit Relay V2":
           "test4" == string.fromBytes(await stream.readLp(1024))
         await allFutures(stream.close())
         await allFutures(src.stop(), dst.stop(), rel.stop())
+
+      asyncTest "Relay resets a hop stream that sends no message":
+        let hopReadTimeout = 100.millis
+        await src.start()
+        for relay in [
+          Relay.new(hopReadTimeout = hopReadTimeout),
+          RelayClient.new(canHop = true, hopReadTimeout = hopReadTimeout),
+        ]:
+          rel = createSwitch(relay, useYamux)
+          await rel.start()
+          await src.connect(rel)
+          # When a read is cancelled, mplex resets the stream, but yamux does not.
+          check (src.connManager.selectMuxer(rel.peerId) of Yamux) == useYamux
+
+          let start = Moment.now()
+          stream = await src.dial(rel.peerId, RelayV2HopCodec)
+          expect LPStreamResetError:
+            discard await stream.readLp(RelayMsgSize)
+          check Moment.now() - start < DefaultHopReadTimeout
+
+          await stream.close()
+          await rel.stop()
+        await src.stop()
+
+      asyncTest "Relay refuses a circuit above maxCircuit":
+        rv2 = Relay.new(maxCircuitPerPeer = 2)
+        rel = createSwitch(rv2, useYamux)
+        await allFutures(rel.start(), src.start(), dst.start())
+        await src.connect(rel)
+        await dst.connect(rel)
+        discard await srcCl.reserve(rel.peerId, rel.peerAddrs)
+        discard await dstCl.reserve(rel.peerId, rel.peerAddrs)
+        # The same limit applies to reservations, so set it after them.
+        rv2.maxCircuit = 1
+
+        let first = rv2.startHop(PeerId.random())
+        await first.client.writeConnect(dst.peerId)
+        check (await first.client.readHopStatus()) == StatusV2.Ok
+
+        let second = rv2.startHop(PeerId.random())
+        await second.client.writeConnect(src.peerId)
+        check (await second.client.readHopStatus()) == StatusV2.ResourceLimitExceeded
+        await second.handled
+        await second.client.close()
+
+        # The end of the first circuit releases its slot.
+        await first.client.close()
+        await first.handled
+        let third = rv2.startHop(PeerId.random())
+        await third.client.writeConnect(src.peerId)
+        check (await third.client.readHopStatus()) == StatusV2.Ok
+        await third.client.close()
+        await third.handled
+        await allFutures(src.stop(), dst.stop(), rel.stop())
+
+      asyncTest "A circuit that waits for its destination counts against maxCircuit":
+        let
+          stopReceived = newFuture[void]()
+          refuseStop = newFuture[void]()
+        dstCl.handler = proc(
+            stream: Stream, proto: ProtoCodec
+        ) {.async: (raises: [CancelledError]).} =
+          try:
+            discard await stream.readLp(RelayMsgSize)
+            stopReceived.complete()
+            await refuseStop.join()
+          except LPStreamError:
+            raiseAssert "destination failed to read the stop message"
+          finally:
+            await stream.close()
+        rv2 = Relay.new()
+        rel = createSwitch(rv2, useYamux)
+        await allFutures(rel.start(), src.start(), dst.start())
+        await src.connect(rel)
+        await dst.connect(rel)
+        discard await srcCl.reserve(rel.peerId, rel.peerAddrs)
+        discard await dstCl.reserve(rel.peerId, rel.peerAddrs)
+        rv2.maxCircuit = 1
+
+        let first = rv2.startHop(PeerId.random())
+        await first.client.writeConnect(dst.peerId)
+        await stopReceived
+
+        let second = rv2.startHop(PeerId.random())
+        await second.client.writeConnect(src.peerId)
+        check (await second.client.readHopStatus()) == StatusV2.ResourceLimitExceeded
+        await second.handled
+        await second.client.close()
+
+        refuseStop.complete()
+        check (await first.client.readHopStatus()) == StatusV2.ConnectionFailed
+        await first.handled
+        await first.client.close()
+        await allFutures(src.stop(), dst.stop(), rel.stop())
+
+      asyncTest "Relay refuses a circuit from a peer to itself":
+        rel = createSwitch(Relay.new(), useYamux)
+        await allFutures(rel.start(), dst.start())
+        await dst.connect(rel)
+        discard await dstCl.reserve(rel.peerId, rel.peerAddrs)
+
+        stream = await dst.dial(rel.peerId, RelayV2HopCodec)
+        await stream.writeConnect(dst.peerId)
+        check (await stream.readHopStatus()) == StatusV2.PermissionDenied
+
+        await stream.close()
+        await allFutures(dst.stop(), rel.stop())
+
+      asyncTest "Relay resets a stop stream with no full reply in time":
+        let stopReset = newFuture[bool]()
+        dstCl.handler = proc(
+            stream: Stream, proto: ProtoCodec
+        ) {.async: (raises: [CancelledError]).} =
+          try:
+            discard await stream.readLp(RelayMsgSize)
+            # This length prefix has no full message after it.
+            await stream.write(@[byte 100, 0])
+            discard await stream.readLp(RelayMsgSize)
+            stopReset.complete(false)
+          except LPStreamError as e:
+            stopReset.complete(e of LPStreamResetError)
+          finally:
+            await stream.close()
+        rv2 = Relay.new(hopReadTimeout = 100.millis)
+        rel = createSwitch(rv2, useYamux)
+        await allFutures(rel.start(), dst.start())
+        await dst.connect(rel)
+        discard await dstCl.reserve(rel.peerId, rel.peerAddrs)
+
+        let
+          failuresBefore = metricValue(libp2p_relay_connections, ["stop_failed"])
+          start = Moment.now()
+          hop = rv2.startHop(PeerId.random())
+        await hop.client.writeConnect(dst.peerId)
+        check (await hop.client.readHopStatus()) == StatusV2.ConnectionFailed
+        await hop.handled
+        check:
+          await stopReset
+          Moment.now() - start < DefaultHopReadTimeout
+          metricValue(libp2p_relay_connections, ["stop_failed"]) == failuresBefore + 1
+
+        await hop.client.close()
+        await allFutures(dst.stop(), rel.stop())
+
+      asyncTest "Relay fails a circuit when the destination does not negotiate":
+        rv2 = Relay.new(hopReadTimeout = 100.millis)
+        rel = createSwitch(rv2, useYamux)
+        await allFutures(rel.start(), dst.start())
+        await dst.connect(rel)
+        discard await dstCl.reserve(rel.peerId, rel.peerAddrs)
+
+        # The destination accepts the stream and does not negotiate a protocol.
+        let release = newFuture[void]()
+        dst.connManager.selectMuxer(rel.peerId).streamHandler = proc(
+            stream: Stream
+        ) {.async: (raises: []).} =
+          await noCancel release.join()
+          await stream.close()
+
+        let
+          failuresBefore = metricValue(libp2p_relay_connections, ["stop_failed"])
+          start = Moment.now()
+          hop = rv2.startHop(PeerId.random())
+        await hop.client.writeConnect(dst.peerId)
+        check (await hop.client.readHopStatus()) == StatusV2.ConnectionFailed
+        await hop.handled
+        check:
+          Moment.now() - start < DefaultHopReadTimeout
+          metricValue(libp2p_relay_connections, ["stop_failed"]) == failuresBefore + 1
+
+        release.complete()
+        await hop.client.close()
+        await allFutures(dst.stop(), rel.stop())
+
+      asyncTest "RelayClient that can hop relays a v2 connection":
+        # Peers use the codec that `rel` advertises, so it must be the v2 hop.
+        rel = createSwitch(RelayClient.new(canHop = true), useYamux)
+        let circuit = await startCircuit()
+
+        stream = await src.dial(dst.peerId, @[circuit], customProtoCodec)
+        check "hello" == string.fromBytes(await stream.readLp(1024))
+        await stream.close()
+        await allFutures(src.stop(), dst.stop(), rel.stop())
+
+      asyncTest "allowStop selects the relays that can deliver a connection":
+        # `allowStop` gets the peer ID of the relay, not that of the source.
+        var allowedPeer = src.peerId
+        dstCl.allowStop = proc(peerId: PeerId): bool =
+          peerId == allowedPeer
+        rel = createSwitch(Relay.new(), useYamux)
+        let circuit = await startCircuit()
+
+        expect DialFailedError:
+          stream = await src.dial(dst.peerId, @[circuit], customProtoCodec)
+
+        allowedPeer = rel.peerId
+        stream = await src.dial(dst.peerId, @[circuit], customProtoCodec)
+        check "hello" == string.fromBytes(await stream.readLp(1024))
+        await stream.close()
+        await allFutures(src.stop(), dst.stop(), rel.stop())
+
+      asyncTest "allowStop rejects a relay before the client reads its request":
+        let refuseAll = proc(peerId: PeerId): bool =
+          false
+        dstCl = RelayClient.new(allowStop = refuseAll)
+        dst = createSwitch(dstCl, useYamux)
+        await rel.start()
+        await dst.start()
+
+        var accepted = 0
+        dstCl.onNewConnection = proc(
+            conn: RawConn, duration: uint32, data: uint64
+        ) {.async: (raises: [CancelledError]).} =
+          accepted.inc()
+
+        stream = await rel.dial(dst, RelayV2StopCodec)
+        let reply = StopMessage.decode(await stream.readLp(RelayMsgSize)).get()
+        check:
+          reply.msgType == StopMessageType.Status
+          reply.status == StatusV2.PermissionDenied
+
+        let request = StopMessage(
+          msgType: Opt.some(StopMessageType.Connect),
+          peer: Opt.some(Peer(peerId: Opt.some(src.peerId))),
+        )
+        await stream.writeLp(encode(request))
+        expect LPStreamError:
+          discard await stream.readLp(RelayMsgSize)
+        check accepted == 0
+        await stream.close()
+        await allFutures(dst.stop(), rel.stop())
+
+      asyncTest "A rejected STOP stream ends with or without the EOF of the peer":
+        type RejectCase = object
+          allowed: bool
+          request: seq[byte]
+          status: StatusV2
+
+        let
+          connect = StopMessage(
+            msgType: Opt.some(StopMessageType.Connect),
+            peer: Opt.some(Peer(peerId: Opt.some(src.peerId))),
+          )
+          cases = [
+            RejectCase(
+              allowed: false, request: encode(connect), status: PermissionDenied
+            ),
+            RejectCase(allowed: true, request: @[0xff'u8], status: MalformedMessage),
+          ]
+
+        var
+          allowed: bool
+          served: Stream # the client side of the last STOP stream
+        dstCl.allowStop = proc(peerId: PeerId): bool =
+          allowed
+        let handler = dstCl.handler
+        dstCl.handler = proc(
+            stream: Stream, proto: ProtoCodec
+        ) {.async: (raises: [CancelledError]).} =
+          served = stream
+          await handler(stream, proto)
+        dst = createSwitch(dstCl, useYamux)
+        await rel.start()
+        await dst.start()
+
+        for c in cases:
+          allowed = c.allowed
+          for peerCloses in [true, false]:
+            checkpoint "status = " & $c.status & ", peerCloses = " & $peerCloses
+            stream = await rel.dial(dst, RelayV2StopCodec)
+            await stream.writeLp(c.request)
+            let reply = StopMessage.decode(await stream.readLp(RelayMsgSize)).get()
+            check:
+              reply.msgType == StopMessageType.Status
+              reply.status == c.status
+            if peerCloses:
+              await stream.close()
+
+            check:
+              await served.join().withTimeout(StopRejectCloseTimeout * 5)
+              served.wasResetLocally() == not peerCloses
+            await stream.close()
+        await allFutures(dst.stop(), rel.stop())
+
+      asyncTest "Malformed STOP request gets a STOP status":
+        await rel.start()
+        await dst.start()
+
+        stream = await rel.dial(dst, RelayV2StopCodec)
+        await stream.writeLp(@[0xff'u8]) # a field tag that does not end
+        let reply = StopMessage.decode(await stream.readLp(RelayMsgSize)).get()
+        check:
+          reply.msgType == StopMessageType.Status
+          reply.status == StatusV2.MalformedMessage
+        await stream.close()
+        await allFutures(dst.stop(), rel.stop())
 
       asyncTest "Connection duration exceeded":
         ldur = 3
@@ -786,3 +1938,24 @@ suite "Circuit Relay V2":
           "testCAB4" == string.fromBytes(await connCAB.readLp(1024))
         await allFutures(connABC.close(), connBCA.close(), connCAB.close())
         await allFutures(switchA.stop(), switchB.stop(), switchC.stop())
+
+      asyncTest "Stopped RelayClient resets incoming STOP streams":
+        await rel.start()
+        await dst.start()
+        defer:
+          await allFutures(dst.stop(), rel.stop())
+
+        await dstCl.stop()
+        stream = await rel.dial(dst, RelayV2StopCodec)
+        defer:
+          await stream.close()
+        expect LPStreamError:
+          await stream.writeLp(
+            encode(
+              StopMessage(
+                msgType: Opt.some(StopMessageType.Connect),
+                peer: Opt.some(Peer(peerId: Opt.some(src.peerId))),
+              )
+            )
+          )
+          discard await stream.readLp(RelayMsgSize).wait(chronos.seconds(1))

@@ -17,7 +17,8 @@ import
   ../stream/connection,
   ../upgrademngrs/upgrade,
   ../utils/opt,
-  ../utils/future
+  ../utils/future,
+  ../utils/zeroqueue
 import ./transport
 import tls/certificate
 
@@ -31,7 +32,10 @@ logScope:
 
 const
   QuicHolePunchPacketSize* = 64
+  DefaultMaxEphemeralDials* = 64
   CodeOutOfRange = 0x1008'u32
+  DrainChunkBytes = 4096
+  MaxUnreadBytes = 64 * 1024 ## Limit of the data that a closed stream keeps for reads.
   QuicAddressFamilyCause = "client supports only IPv4/IPv6 address"
   QuicCertCountCause = "certificate count is not one"
   QuicCertGenerateCause = "cannot generate certificate"
@@ -57,9 +61,18 @@ type
   QuicStream* = ref object of P2PConnection
     session: QuicSession
     stream: LsquicStream
+    unread: ZeroQueue ## Data that `drain` read and no `readOnce` took.
+    drained: bool ## `drain` ended.
+    unreadChanged: AsyncEvent ## Fires when `unread` or `drained` changes.
+    unreadSpace: AsyncEvent ## Fires when a read makes space in `unread`.
+    nativeReading: bool ## A `readOnce` waits for the native stream.
+    nativeReadDone: AsyncEvent ## Fires when that `readOnce` ends.
+    finishFut: Future[void].Raising([]) ## Runs from a local close to the release.
 
   QuicSession* = ref object of P2PConnection
     connection: QuicConnection
+    ownEndpoint: Opt[QuicEndpoint]
+      ## Set when no other connection uses the endpoint. It closes with the session.
     streams: HashSet[QuicStream]
     inTimeout: Duration
     outTimeout: Duration
@@ -86,6 +99,9 @@ proc new(
   let quicstream = QuicStream(
     session: session,
     stream: stream,
+    unreadChanged: newAsyncEvent(),
+    unreadSpace: newAsyncEvent(),
+    nativeReadDone: newAsyncEvent(),
     muxerStreamId: Opt.some(stream.id),
     timeout: timeout,
     observedAddr: oaddr,
@@ -105,7 +121,8 @@ method getWrapped*(self: QuicStream): P2PConnection =
 
 when defined(libp2p_agents_metrics):
   proc trackPeerIdentity(s: QuicSession) =
-    if not s.tracked and s.shortAgent.len > 0:
+    # A read or a write can end after `close` removed the peer from the gauge.
+    if not s.tracked and not s.isClosed and s.shortAgent.len > 0:
       libp2p_peers_identity.inc(labelValues = [s.shortAgent])
       s.tracked = true
 
@@ -113,6 +130,81 @@ when defined(libp2p_agents_metrics):
     if s.tracked:
       libp2p_peers_identity.dec(labelValues = [s.shortAgent])
       s.tracked = false
+
+proc countRead(stream: QuicStream, bytes: int) =
+  libp2p_network_bytes.inc(bytes.int64, labelValues = ["in"])
+  when defined(libp2p_agents_metrics):
+    stream.session.trackPeerIdentity()
+    if stream.session.tracked:
+      libp2p_peers_traffic_read_bytes.inc(
+        bytes.int64, labelValues = [stream.shortAgent]
+      )
+
+proc waitUnreadSpace(stream: QuicStream) {.async: (raises: [CancelledError]).} =
+  ## Waits until a read makes space in `unread`, or until the native stream closes.
+  stream.unreadSpace.clear()
+  let space = stream.unreadSpace.wait()
+  let native = stream.stream.closed.wait()
+  try:
+    await (space or native)
+  finally:
+    await space.cancelAndWait()
+    await native.cancelAndWait()
+
+proc drain(stream: QuicStream) {.async: (raises: []).} =
+  ## Reads the native stream until the peer ends it.
+  ## Pauses while `unread` is over its limit, and the flow control then stops the peer.
+  var chunk = newSeqUninit[byte](DrainChunkBytes)
+  try:
+    # A read that started before the close gets its data first.
+    while stream.nativeReading:
+      await stream.nativeReadDone.wait()
+    if stream.wasResetLocally or stream.session.isClosed:
+      return
+
+    while true:
+      if stream.stream.closed.isSet() or stream.wasResetLocally or
+          stream.session.isClosed:
+        break
+      # The end can come after the data that fills `unread`.
+      # One more byte than the limit lets a read wait for that end.
+      let free = MaxUnreadBytes + 1 - stream.unread.len
+      if free <= 0:
+        if stream.stream.isEof:
+          # The end came with the last data, and this read lets LSQUIC free the stream.
+          let bytes = await stream.stream.readOnce(addr chunk[0], 1)
+          if bytes == 0 or stream.wasResetLocally:
+            break
+          stream.countRead(bytes)
+          stream.unread.push(chunk[0 ..< bytes])
+          stream.unreadChanged.fire()
+          continue
+        await stream.waitUnreadSpace()
+        continue
+
+      let bytes = await stream.stream.readOnce(addr chunk[0], min(chunk.len, free.int))
+      if bytes == 0 or stream.wasResetLocally:
+        break
+      stream.countRead(bytes)
+      stream.unread.push(chunk[0 ..< bytes])
+      stream.unreadChanged.fire()
+  except CancelledError, StreamError:
+    discard # The next `readOnce` gets the error from the native stream.
+
+proc takeUnread(
+    stream: QuicStream, pbytes: pointer, nbytes: int
+): Future[int] {.async: (raises: [CancelledError]).} =
+  ## Takes data that `drain` read, and waits for it while `drain` runs.
+  ## Returns 0 when `drain` ended and no data is left.
+  while stream.unread.isEmpty() and not stream.drained and not stream.wasResetLocally:
+    stream.unreadChanged.clear()
+    await stream.unreadChanged.wait()
+  if stream.wasResetLocally:
+    return 0
+  let bytes = stream.unread.consumeTo(pbytes, nbytes)
+  if bytes > 0 and stream.unread.len <= MaxUnreadBytes:
+    stream.unreadSpace.fire()
+  bytes
 
 method readOnce*(
     stream: QuicStream, pbytes: pointer, nbytes: int
@@ -123,24 +215,37 @@ method readOnce*(
   if stream.atEof:
     raise newLPStreamRemoteClosedError()
 
+  if nbytes == 0:
+    return 0
+
+  if stream.isClosed:
+    # A local close ends only the write side.
+    let bytes = await stream.takeUnread(pbytes, nbytes)
+    if stream.wasResetLocally:
+      raise newLPStreamClosedError()
+    if bytes > 0:
+      stream.activity = true
+      return bytes
+
   var readLen: int
+  stream.nativeReading = true
+  stream.nativeReadDone.clear()
   try:
     readLen = await stream.stream.readOnce(cast[ptr byte](pbytes), nbytes)
-  except StreamError as e:
+  except StreamError:
+    if stream.wasResetLocally:
+      raise newLPStreamClosedError()
     raise newLPStreamResetError()
+  finally:
+    stream.nativeReading = false
+    stream.nativeReadDone.fire()
 
   if readLen == 0:
     stream.isEof = true
     return 0
 
   stream.activity = true
-  libp2p_network_bytes.inc(readLen.int64, labelValues = ["in"])
-  when defined(libp2p_agents_metrics):
-    stream.session.trackPeerIdentity()
-    if stream.session.tracked:
-      libp2p_peers_traffic_read_bytes.inc(
-        readLen.int64, labelValues = [stream.shortAgent]
-      )
+  stream.countRead(readLen)
   return readLen
 
 method write*(
@@ -170,6 +275,32 @@ method closeWrite*(stream: QuicStream) {.async: (raises: []).} =
   except CancelledError, StreamError:
     discard
 
+proc release(stream: QuicStream) {.async: (raises: []).} =
+  ## Takes the stream out of its session, stops its idle timer and wakes `join`.
+  if stream.closeEvent.isSet():
+    return
+  stream.session.streams.excl(stream)
+  await procCall P2PConnection(stream).closeImpl()
+
+proc finish(stream: QuicStream, writeDone: AsyncEvent) {.async: (raises: []).} =
+  ## Ends the write side, and releases the stream when the native stream ends.
+  ## Fires `writeDone` when the write side ended.
+  ## LSQUIC frees the native stream only after a read gets the end of the peer.
+  ## `drain` does this read, because a caller can stop at `close`.
+  await stream.closeWrite()
+  writeDone.fire()
+
+  # LSQUIC frees the native stream only when the write side ended before that read.
+  if not stream.wasResetLocally and not stream.session.isClosed:
+    await stream.drain()
+  stream.drained = true
+  stream.unreadChanged.fire()
+
+  await noCancel stream.stream.closed.wait()
+  if stream.wasResetLocally or not stream.stream.isEof:
+    stream.unread.clear() # After a reset or a lost connection, reads must fail.
+  await stream.release()
+
 method join*(stream: QuicStream) {.async: (raises: [CancelledError]).} =
   # After FIN, a peer can still stop our writes while no I/O is pending.
   let local = stream.closeEvent.wait()
@@ -178,6 +309,7 @@ method join*(stream: QuicStream) {.async: (raises: [CancelledError]).} =
     await (local or native)
     if not stream.isClosed:
       await stream.close()
+    await local
   finally:
     await local.cancelAndWait()
     await native.cancelAndWait()
@@ -193,18 +325,29 @@ method remoteResetCode*(stream: QuicStream): Opt[uint32] =
   Opt.some(code.get().uint32)
 
 method resetImpl*(stream: QuicStream) {.async: (raises: []).} =
+  stream.unread.clear()
+  stream.unreadChanged.fire()
   stream.stream.reset(stream.localResetCode.get(0'u32))
   stream.isEof = true
-  stream.session.streams.excl(stream)
-  await procCall P2PConnection(stream).closeImpl()
+  if not stream.finishFut.isNil:
+    await noCancel stream.finishFut
+  await stream.release()
 
 method closeImpl*(stream: QuicStream) {.async: (raises: []).} =
-  try:
-    await stream.stream.close()
-  except CancelledError, StreamError:
-    discard
-  stream.session.streams.excl(stream)
-  await procCall P2PConnection(stream).closeImpl()
+  ## Ends the write side only.
+  ## The stream stays in its session, with its idle timer, until the native stream ends.
+  ## So `reset` and the idle timeout can end the stream of a silent peer.
+  let writeDone = newAsyncEvent()
+  # A reset or a session close can come during `closeWrite`, and it needs `finishFut`.
+  if stream.finishFut.isNil:
+    stream.finishFut = stream.finish(writeDone)
+  await noCancel writeDone.wait()
+
+proc closeWait(endpoint: QuicEndpoint) {.async: (raises: []).} =
+  ## Each caller returns after the socket is closed. A second call of `stop`
+  ## returns immediately, also when the first call is still in progress.
+  await noCancel endpoint.stop()
+  await noCancel endpoint.datagramTransport().join()
 
 # Session
 method closed*(session: QuicSession): bool {.raises: [].} =
@@ -217,12 +360,19 @@ method close*(session: QuicSession) {.async: (raises: []).} =
 
   session.isClosed = true
 
-  let streams = session.streams
-  session.streams.clear()
-  await noCancel allFutures(streams.mapIt(it.close()))
+  # A stream that ends leaves `session.streams`, so use a copy.
+  let streams = toSeq(session.streams)
   session.connection.close()
+  # After this close, LSQUIC can keep a native stream until the peer answers.
+  for stream in streams:
+    if not stream.stream.closed.isSet():
+      stream.stream.abort()
+  await noCancel allFutures(streams.mapIt(it.close()))
+  await noCancel allFutures(streams.mapIt(it.finishFut).filterIt(not it.isNil))
   when defined(libp2p_agents_metrics):
     session.untrackPeerIdentity()
+  session.ownEndpoint.ifValue(endpoint):
+    await endpoint.closeWait()
   await procCall P2PConnection(session).closeImpl()
 
 proc getStream(
@@ -237,6 +387,11 @@ proc getStream(
     stream = await session.connection.incomingStream()
   of Direction.Out:
     stream = await session.connection.openStream()
+
+  # The session can close during the wait, and its close does not know this stream.
+  if session.closed:
+    stream.abort()
+    raise newException(ConnectionClosedError, "session is closed")
 
   let timeout = if direction == Direction.In: session.inTimeout else: session.outTimeout
   let qs = QuicStream.new(
@@ -380,10 +535,14 @@ type QuicTransport* = ref object of Transport
   acceptFuts: seq[QuicAcceptType]
   dialEndpoint4: Opt[QuicEndpoint]
   dialEndpoint6: Opt[QuicEndpoint]
+  ephemeralDials: seq[QuicEndpoint] ## The endpoints of the ephemeral dials in progress.
+  maxEphemeralDials: int
+  stopping: bool ## Set from the start of `stop` until the next `start`.
   privateKey: PrivateKey
   connections: HashSet[P2PConnection]
   rng: Rng
   certGenerator: CertGenerator
+  tlsConfig: Opt[TLSConfig] ## Made one time, because a new certificate is expensive.
   closeFuts: seq[Future[void]]
   inTimeout: Duration
   outTimeout: Duration
@@ -438,7 +597,9 @@ proc new*(
     outTimeout: Duration = DefaultChanTimeout,
     engineConfig: QuicEngineConfig = DefaultQuicEngineConfig,
     keyExchange: QuicKeyExchange = QuicKeyExchange.Default,
+    maxEphemeralDials: int = DefaultMaxEphemeralDials,
 ): QuicTransport =
+  ## `maxEphemeralDials` is the limit of `dialEphemeral` calls in progress.
   doAssert not rng.isNil, "Rng is nil"
 
   let self = QuicTransport(
@@ -450,6 +611,7 @@ proc new*(
     outTimeout: outTimeout,
     engineConfig: engineConfig,
     keyExchange: keyExchange,
+    maxEphemeralDials: maxEphemeralDials,
   )
   procCall Transport(self).initialize()
   self
@@ -465,7 +627,9 @@ proc new*(
     outTimeout: Duration = DefaultChanTimeout,
     engineConfig: QuicEngineConfig = DefaultQuicEngineConfig,
     keyExchange: QuicKeyExchange = QuicKeyExchange.Default,
+    maxEphemeralDials: int = DefaultMaxEphemeralDials,
 ): QuicTransport =
+  ## `maxEphemeralDials` is the limit of `dialEphemeral` calls in progress.
   doAssert not rng.isNil, "Rng is nil"
 
   let self = QuicTransport(
@@ -477,6 +641,7 @@ proc new*(
     outTimeout: outTimeout,
     engineConfig: engineConfig,
     keyExchange: keyExchange,
+    maxEphemeralDials: maxEphemeralDials,
   )
   procCall Transport(self).initialize()
   self
@@ -517,6 +682,15 @@ proc makeConfig(self: QuicTransport): LPResult[TLSConfig] =
   except QuicConfigError as e:
     err(e, QuicTlsConfigCause)
 
+proc getTlsConfig(self: QuicTransport): LPResult[TLSConfig] =
+  ## All endpoints share one config.
+  ## A failure is not cached, so a later retry can succeed.
+  if self.tlsConfig.isNone():
+    # With refc, `Opt.some(?...)` in the assignment stores a nil config on a failure.
+    let tlsConfig = ?self.makeConfig()
+    self.tlsConfig = Opt.some(tlsConfig)
+  ok(self.tlsConfig.get())
+
 proc toMultiAddress(ta: TransportAddress): MaResult[MultiAddress] =
   concat(?MultiAddress.init(ta, IPPROTO_UDP), ?MultiAddress.init("/quic-v1"))
 
@@ -524,7 +698,7 @@ proc listen(
     self: QuicTransport, addrs: openArray[TransportAddress]
 ): LPResult[seq[MultiAddress]] =
   ## Endpoints created before a failure stay in `self.listeners` for the caller to stop.
-  let tlsConfig = ?self.makeConfig()
+  let tlsConfig = ?self.getTlsConfig()
   var listenMAs: seq[MultiAddress]
   for ta in addrs:
     let endpoint =
@@ -554,6 +728,7 @@ method start*(
 
   doAssert self.listeners.len == 0, "start() already called"
 
+  self.stopping = false
   let addrsTa = self.toTransportAddress(addrs).valueOrRaise(TransportStartError)
   let listenMAs = self.listen(addrsTa).valueOr:
     await noCancel allFutures(self.listeners.mapIt(it.stop()))
@@ -564,16 +739,24 @@ method start*(
   info "QUIC transport started", addresses = self.addrs
 
 method stop*(transport: QuicTransport) {.async: (raises: []).} =
+  transport.stopping = true
   let wasRunning = transport.running
   if wasRunning:
     await noCancel procCall Transport(transport).stop()
   else:
     warn "QUIC transport already stopped"
 
-  let futs = transport.connections.mapIt(it.close())
-  await noCancel allFutures(futs)
+  # An ephemeral dial that connects adds its session to `connections`.
+  # So these dials must end before the sessions close.
+  await noCancel allFutures(transport.ephemeralDials.mapIt(it.closeWait()))
 
-  await noCancel allFutures(transport.closeFuts)
+  # A dial from a shared endpoint can connect while these sessions close. Nothing
+  # here closes its session. So take both lists now, or else `stop` can wait forever.
+  let
+    sessionsClosed = allFutures(transport.connections.mapIt(it.close()))
+    cleanupsDone = allFutures(transport.closeFuts)
+  await noCancel sessionsClosed
+  await noCancel cleanupsDone
   transport.closeFuts = @[]
 
   var endpointStops: seq[Future[void]]
@@ -594,7 +777,10 @@ method stop*(transport: QuicTransport) {.async: (raises: []).} =
     info "QUIC transport stopped", addresses = transport.addrs
 
 proc wrapConnection(
-    transport: QuicTransport, connection: QuicConnection, transportDir: Direction
+    transport: QuicTransport,
+    connection: QuicConnection,
+    transportDir: Direction,
+    ownEndpoint = Opt.none(QuicEndpoint),
 ): LPResult[QuicSession] =
   let observedAddr = ?toMultiAddress(connection.remoteAddress())
   let localAddr = ?toMultiAddress(connection.localAddress())
@@ -603,6 +789,7 @@ proc wrapConnection(
     dir: transportDir,
     objName: "QuicSession",
     connection: connection,
+    ownEndpoint: ownEndpoint,
     observedAddr: Opt.some(observedAddr),
     localAddr: Opt.some(localAddr),
     inTimeout: transport.inTimeout,
@@ -686,7 +873,7 @@ proc listenerEndpointFor(
 proc newDialEndpoint(
     self: QuicTransport, family: AddressFamily
 ): LPResult[QuicEndpoint] =
-  let tlsConfig = ?self.makeConfig()
+  let tlsConfig = ?self.getTlsConfig()
   try:
     ok(QuicEndpoint.new(tlsConfig, family, engineConfig = self.engineConfig))
   except QuicError as e:
@@ -735,6 +922,44 @@ proc holePunch(
     let delay = self.rng.rand(10, 200)
     await sleepAsync(delay.milliseconds)
 
+proc dialTAddress(
+    address: MultiAddress
+): TransportAddress {.raises: [QuicTransportDialError].} =
+  initTAddress(address).valueOr:
+    raise error.toException(
+      QuicTransportDialError,
+      "QuicTransport.dial called with invalid address " & $address,
+    )
+
+proc dialFrom(
+    self: QuicTransport,
+    endpoint: QuicEndpoint,
+    address: TransportAddress,
+    peerId: Opt[PeerId],
+    ownEndpoint = Opt.none(QuicEndpoint),
+): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+  let quicConnection =
+    try:
+      if peerId.isSome():
+        await endpoint.dial(
+          address, PeerIdCertificateVerifier(expectedPeerId: peerId.get())
+        )
+      else:
+        await endpoint.dial(address)
+    except QuicError as e:
+      raise
+        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
+    except DialError as e:
+      raise
+        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
+    except TransportOsError as e:
+      raise
+        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
+
+  self.wrapConnection(quicConnection, Direction.Out, ownEndpoint).valueOr:
+    quicConnection.close()
+    raise error.toException(QuicTransportDialError, "QuicTransport.dial failed")
+
 method dial*(
     self: QuicTransport,
     hostname: string,
@@ -742,11 +967,7 @@ method dial*(
     peerId: Opt[PeerId] = Opt.none(PeerId),
     dir: Direction = Direction.Out,
 ): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
-  let taAddress = initTAddress(address).valueOr:
-    raise error.toException(
-      QuicTransportDialError,
-      "QuicTransport.dial called with invalid address " & $address,
-    )
+  let taAddress = dialTAddress(address)
 
   if dir == Direction.In:
     let listenerEndpoint = self.listenerEndpointFor(taAddress).valueOr:
@@ -760,28 +981,41 @@ method dial*(
 
   let endpoint = self.dialEndpointFor(taAddress).valueOr:
     raise error.toException(QuicTransportDialError, "QuicTransport.dial failed")
+  await self.dialFrom(endpoint, taAddress, peerId)
 
-  let quicConnection =
-    try:
-      if peerId.isSome():
-        await endpoint.dial(
-          taAddress, PeerIdCertificateVerifier(expectedPeerId: peerId.get())
-        )
-      else:
-        await endpoint.dial(taAddress)
-    except QuicError as e:
-      raise
-        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
-    except DialError as e:
-      raise
-        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
-    except TransportOsError as e:
-      raise
-        newException(QuicTransportDialError, "QuicTransport.dial failed. " & e.msg, e)
+method dialEphemeral*(
+    self: QuicTransport,
+    hostname: string,
+    address: MultiAddress,
+    peerId: Opt[PeerId] = Opt.none(PeerId),
+): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+  ## `dial` shares the UDP socket of a listener. This dial opens a new UDP socket,
+  ## which closes with the connection.
+  if self.stopping:
+    raise newTransportClosedError()
+  if self.ephemeralDials.len >= self.maxEphemeralDials:
+    raise
+      newException(QuicTransportDialError, "Too many concurrent ephemeral QUIC dials")
 
-  self.wrapConnection(quicConnection, Direction.Out).valueOr:
-    quicConnection.close()
-    raise error.toException(QuicTransportDialError, "QuicTransport.dial failed")
+  let
+    taAddress = dialTAddress(address)
+    endpoint = self.newDialEndpoint(taAddress.family).valueOr:
+      raise error.toException(QuicTransportDialError, "QuicTransport.dial failed")
+
+  self.ephemeralDials.add(endpoint)
+  var connected = false
+  defer:
+    if not connected:
+      await noCancel endpoint.closeWait()
+    self.ephemeralDials.keepItIf(it != endpoint)
+
+  let conn = await self.dialFrom(endpoint, taAddress, peerId, Opt.some(endpoint))
+  if self.stopping:
+    # `stop` can miss a session that connects while it runs.
+    await noCancel conn.close()
+    raise newTransportClosedError()
+  connected = true
+  conn
 
 method upgrade*(
     self: QuicTransport, conn: RawConn, peerId: Opt[PeerId]
