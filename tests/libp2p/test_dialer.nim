@@ -8,6 +8,7 @@ import chronos, metrics, sequtils, results, stew/byteutils
 import
   ../../libp2p/[
     builders,
+    connmanager,
     dialcandidate,
     muxers/muxer,
     nameresolving/mockresolver,
@@ -27,11 +28,15 @@ import
     metrics_utils,
   ]
 
+privateAccess(ConnManager)
 privateAccess(PeerStore)
+privateAccess(Switch)
 
 const ImmediateBackoff =
   DialBackoffConfig(tolerance: 0, base: 1.minutes, factor: 2, maxDelay: 1.minutes)
   ## One failure holds an address or a peer off for the rest of the test.
+
+const EchoCodec = ProtoCodec("/test/echo/1.0.0")
 
 proc replaceIdentifyHandler(sw: Switch, handler: LPProtoHandler) =
   for holder in sw.ms.handlers:
@@ -56,6 +61,67 @@ proc stallAfterIdentify(sw: Switch) =
     await stream.join()
 
   sw.replaceIdentifyHandler(hold)
+
+proc stallFirstIdentify(sw: Switch): AsyncEvent =
+  ## Never answer the first identify request. The event fires when that request arrives.
+  let arrived = newAsyncEvent()
+  for holder in sw.ms.handlers:
+    if IdentifyCodec in holder.protos:
+      let answer = holder.protocol.handler
+      holder.protocol.handler = proc(
+          stream: Stream, proto: ProtoCodec
+      ) {.async: (raises: [CancelledError]).} =
+        if arrived.isSet():
+          await answer(stream, proto)
+        else:
+          arrived.fire()
+          await stream.join()
+  arrived
+
+type HeldIdentify = ref object
+  arrived, released: AsyncEvent
+  answers: bool
+
+proc holdFirstIdentify(sw: Switch): HeldIdentify =
+  ## Hold the first identify request until `release`.
+  let held = HeldIdentify(arrived: newAsyncEvent(), released: newAsyncEvent())
+  for holder in sw.ms.handlers:
+    if IdentifyCodec in holder.protos:
+      let answer = holder.protocol.handler
+      holder.protocol.handler = proc(
+          stream: Stream, proto: ProtoCodec
+      ) {.async: (raises: [CancelledError]).} =
+        if not held.arrived.isSet():
+          held.arrived.fire()
+          await held.released.wait()
+          if not held.answers:
+            await stream.close()
+            return
+        await answer(stream, proto)
+  held
+
+proc release(held: HeldIdentify, answers: bool) =
+  ## Answer the held request, or end its stream with no answer.
+  held.answers = answers
+  held.released.fire()
+
+proc mountEcho(sw: Switch) {.raises: [LPError].} =
+  proc echoOnce(
+      stream: Stream, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
+    try:
+      await stream.writeLp(await stream.readLp(1024))
+    except LPStreamError:
+      discard
+
+  sw.mount(LPProtocol.new(@[EchoCodec], echoOnce))
+
+proc echoes(stream: Stream): Future[bool] {.async.} =
+  ## Whether the remote answers on this stream.
+  defer:
+    await stream.close()
+  await stream.writeLp("ping")
+  string.fromBytes(await stream.readLp(1024)) == "ping"
 
 proc relayAddr(relay: string): MultiAddress =
   ma(relay & "/p2p/" & $PeerId.random() & "/p2p-circuit")
@@ -235,6 +301,391 @@ suite "Dialer":
     let dialed = await dialer.connect(dst.peerAddrs[0], allowUnknownPeerId = true)
 
     check dialed == dst.peerId
+
+  asyncTest "A stalling dial does not block a dial that reuses an open connection":
+    let
+      stall = startStallServer()
+      src = makeStandardSwitch(TcpAutoAddress)
+      dst = makeStandardSwitch(TcpAutoAddress)
+    dst.mountEcho()
+    await src.start()
+    await dst.start()
+    await src.connect(dst)
+
+    # This dial holds the dial lock of the peer until its timeout, like a hole punch.
+    let stalling = src.connect(dst.peerId, @[stall.address], reuseConnection = false)
+    defer:
+      await noCancel stalling.cancelAndWait()
+      await allFutures(src.stop(), dst.stop())
+      await stall.stop()
+    await stall.waitAccepted()
+
+    let stream = await src.dial(dst.peerId, dst.peerAddrs, @[EchoCodec])
+
+    check:
+      not stalling.finished()
+      src.connManager.connCount(dst.peerId) == 1
+      await stream.echoes()
+
+  asyncTest "A stalling dial blocks the dials that ask for a new connection":
+    let
+      stall = startStallServer()
+      src = makeStandardSwitch(TcpAutoAddress)
+      dst = makeStandardSwitch(TcpAutoAddress)
+    dst.mountEcho()
+    await src.start()
+    await dst.start()
+    await src.connect(dst)
+
+    let stalling = src.connect(dst.peerId, @[stall.address], reuseConnection = false)
+    defer:
+      await noCancel stalling.cancelAndWait()
+      await allFutures(src.stop(), dst.stop())
+      await stall.stop()
+    await stall.waitAccepted()
+
+    let
+      forced = src.dial(dst.peerId, dst.peerAddrs, @[EchoCodec], forceDial = true)
+      fresh = src.connect(dst, reuseConnection = false)
+    check:
+      await forced.isBlockedAfter(200.milliseconds, cancel = true)
+      await fresh.isBlockedAfter(200.milliseconds, cancel = true)
+
+  asyncTest "A dial replaces a dead connection that is still stored":
+    let
+      src = makeStandardSwitch(TcpAutoAddress)
+      dst = makeStandardSwitch(TcpAutoAddress)
+    dst.mountEcho()
+    await src.start()
+    await dst.start()
+    defer:
+      await allFutures(src.stop(), dst.stop())
+    await src.connect(dst)
+
+    # No callback runs between the close and the dial, so the connection stays stored.
+    let
+      closed = src.connManager.selectMuxer(dst.peerId)
+      closing = closed.connection.close()
+    check:
+      closed.connection.closed()
+      closed in src.connManager
+    let stream = await src.dial(dst.peerId, dst.peerAddrs, @[EchoCodec])
+    await closing
+    check await stream.echoes()
+
+    # A connection at EOF is dead too, because no reply can arrive on it.
+    src.connManager.selectMuxer(dst.peerId).connection.isEof = true
+    let other = await src.dial(dst.peerId, dst.peerAddrs, @[EchoCodec])
+    check await other.echoes()
+
+  asyncTest "A dial prefers an outgoing connection":
+    let
+      src = makeStandardSwitch(TcpAutoAddress)
+      dst = makeStandardSwitch(TcpAutoAddress)
+    dst.mountEcho()
+    await src.start()
+    await dst.start()
+    defer:
+      await allFutures(src.stop(), dst.stop())
+    await dst.connect(src)
+    await src.connect(dst, reuseConnection = false)
+    check src.connManager.connCount(dst.peerId) == 2
+
+    let stream = await src.dial(dst.peerId, dst.peerAddrs, @[EchoCodec])
+    check:
+      stream.transportDir == Direction.Out
+      await stream.echoes()
+
+  asyncTest "A dial does not reuse a connection that its own dial can still close":
+    let
+      src = makeStandardSwitch(TcpAutoAddress)
+      dst = makeStandardSwitch(TcpAutoAddress)
+    dst.mountEcho()
+    await src.start()
+    await dst.start()
+    defer:
+      await allFutures(src.stop(), dst.stop())
+
+    let
+      identifying = dst.stallFirstIdentify()
+      first = src.connect(dst)
+    await identifying.wait()
+    check src.connManager.connCount(dst.peerId) == 1
+
+    # The cancel closes the connection of the first dial, so the second needs its own.
+    let second = src.dial(dst.peerId, dst.peerAddrs, @[EchoCodec])
+    await first.cancelAndWait()
+
+    let stream = await second
+    check await stream.echoes()
+
+  asyncTest "A dial reuses an older connection while a new one waits for identify":
+    let
+      src = makeStandardSwitch(TcpAutoAddress)
+      dst = makeStandardSwitch(TcpAutoAddress)
+      identified = newAsyncEvent()
+    proc onIdentified(
+        peerId: PeerId, event: PeerEvent
+    ) {.async: (raises: [CancelledError]).} =
+      identified.fire()
+
+    dst.mountEcho()
+    src.addPeerEventHandler(onIdentified, PeerEventKind.Identified)
+    await src.start()
+    await dst.start()
+    defer:
+      await allFutures(src.stop(), dst.stop())
+
+    # The older connection is an incoming one, like the relayed one of a hole punch.
+    await dst.connect(src)
+    await identified.wait()
+    let
+      identifying = dst.stallFirstIdentify()
+      upgrading = src.connect(dst, reuseConnection = false)
+    await identifying.wait()
+    check src.connManager.connCount(dst.peerId) == 2
+
+    let stream = await src.dial(dst.peerId, dst.peerAddrs, @[EchoCodec])
+    check not upgrading.finished()
+
+    # The cancel closes the new connection only.
+    await upgrading.cancelAndWait()
+    check await stream.echoes()
+
+  asyncTest "A dial does not reuse an incoming connection that can still fail":
+    for cancelled in [false, true]:
+      checkpoint "incoming upgrade cancelled: " & $cancelled
+      let
+        src = makeStandardSwitch(TcpAutoAddress)
+        dst = makeStandardSwitch(TcpAutoAddress)
+        held = dst.holdFirstIdentify()
+      dst.mountEcho()
+      await src.start()
+      await dst.start()
+      defer:
+        held.release(answers = false)
+        await allFutures(src.stop(), dst.stop())
+
+      await dst.connect(src)
+      await held.arrived.wait()
+      let incoming = src.connManager.selectMuxer(dst.peerId)
+      check:
+        incoming.connection.dir == Direction.In
+        incoming.upgrading
+        src.connManager.selectMuxer(dst.peerId, skipUpgrading = true).isNil
+
+      let stream = await src.dial(dst.peerId, dst.peerAddrs, @[EchoCodec])
+      check:
+        stream.transportDir == Direction.Out
+        src.connManager.connCount(dst.peerId) == 2
+
+      # The end of the incoming upgrade closes the incoming connection only.
+      if cancelled:
+        check src.upgradeFuts.len == 1
+        await src.upgradeFuts[0].cancelAndWait()
+      else:
+        held.release(answers = false)
+      await incoming.connection.join()
+      check:
+        incoming.upgrading
+        await stream.echoes()
+
+  asyncTest "A dial reuses an incoming connection after its upgrade finishes":
+    let
+      src = makeStandardSwitch(TcpAutoAddress)
+      dst = makeStandardSwitch(TcpAutoAddress)
+      held = dst.holdFirstIdentify()
+    dst.mountEcho()
+    await src.start()
+    await dst.start()
+    defer:
+      await allFutures(src.stop(), dst.stop())
+
+    await dst.connect(src)
+    await held.arrived.wait()
+    let incoming = src.connManager.selectMuxer(dst.peerId)
+    check:
+      incoming.upgrading
+      src.upgradeFuts.len == 1
+    let upgrade = src.upgradeFuts[0]
+    held.release(answers = true)
+    await upgrade
+    check not incoming.upgrading
+
+    let stream = await src.dial(dst.peerId, dst.peerAddrs, @[EchoCodec])
+    check:
+      stream.transportDir == Direction.In
+      src.connManager.connCount(dst.peerId) == 1
+      await stream.echoes()
+
+  asyncTest "A dial to a stalling address reuses an incoming connection once its upgrade finishes":
+    let
+      stall = startStallServer()
+      secondStall = startStallServer()
+      src = makeStandardSwitchBuilder(TcpAutoAddress).withMaxInOut(10, 1).build()
+      dst = makeStandardSwitch(TcpAutoAddress)
+      held = dst.holdFirstIdentify()
+    dst.mountEcho()
+    await src.start()
+    await dst.start()
+    defer:
+      held.release(answers = false)
+      await allFutures(src.stop(), dst.stop())
+      await allFutures(stall.stop(), secondStall.stop())
+
+    await dst.connect(src)
+    await held.arrived.wait()
+    let
+      incoming = src.connManager.selectMuxer(dst.peerId)
+      handlersBefore = src.connManager.peerEvents[PeerEventKind.Identified].len
+    check incoming.upgrading
+
+    # Cancelling a racing dial removes its temporary handler and releases its slot.
+    let cancelled = src.dial(dst.peerId, @[stall.address], @[EchoCodec])
+    await stall.waitAccepted()
+    check src.connManager.peerEvents[PeerEventKind.Identified].len == handlersBefore + 1
+    await cancelled.cancelAndWait()
+    check:
+      cancelled.cancelled()
+      src.connManager.peerEvents[PeerEventKind.Identified].len == handlersBefore
+
+    let dialing = src.dial(dst.peerId, @[secondStall.address], @[EchoCodec])
+    await secondStall.waitAccepted()
+    check:
+      not dialing.finished()
+      src.connManager.peerEvents[PeerEventKind.Identified].len == handlersBefore + 1
+
+    held.release(answers = true)
+    let stream = await dialing
+    check:
+      stream.transportDir == Direction.In
+      src.connManager.connCount(dst.peerId) == 1
+      src.connManager.peerEvents[PeerEventKind.Identified].len == handlersBefore
+      await stream.echoes()
+
+    # The sole outgoing slot was released when the incoming connection won the race.
+    await src.connect(dst, reuseConnection = false)
+    check src.connManager.connCount(dst.peerId) == 2
+
+  asyncTest "An Identified handler can dial a peer whose incoming connection is upgrading":
+    let
+      stall = startStallServer()
+      src = makeStandardSwitch(TcpAutoAddress)
+      trigger = makeStandardSwitch(TcpAutoAddress)
+      dst = makeStandardSwitch(TcpAutoAddress)
+      held = dst.holdFirstIdentify()
+      nestedResult = newFuture[bool]("nestedResult")
+    dst.mountEcho()
+
+    proc onIdentified(
+        peerId: PeerId, event: PeerEvent
+    ) {.async: (raises: [CancelledError]).} =
+      if peerId != trigger.peerId:
+        return
+      try:
+        let stream = await src.dial(dst.peerId, @[stall.address], @[EchoCodec])
+        let ok = await stream.echoes()
+        await stream.close()
+        nestedResult.complete(ok and stream.transportDir == Direction.In)
+      except CatchableError:
+        nestedResult.complete(false)
+
+    proc secondHandler(
+        peerId: PeerId, event: PeerEvent
+    ) {.async: (raises: [CancelledError]).} =
+      discard
+
+    src.addPeerEventHandler(onIdentified, PeerEventKind.Identified)
+    src.addPeerEventHandler(secondHandler, PeerEventKind.Identified)
+    await allFutures(src.start(), trigger.start(), dst.start())
+    defer:
+      held.release(answers = false)
+      await allFutures(src.stop(), trigger.stop(), dst.stop())
+      await stall.stop()
+
+    await dst.connect(src)
+    await held.arrived.wait()
+    let handlersBefore = src.connManager.peerEvents[PeerEventKind.Identified].len
+
+    let triggerConnect = trigger.connect(src)
+    await stall.waitAccepted()
+    check not nestedResult.finished()
+
+    held.release(answers = true)
+    await triggerConnect
+    check:
+      await nestedResult
+      src.connManager.peerEvents[PeerEventKind.Identified].len == handlersBefore
+
+  asyncTest "A dial that cannot connect uses an upgrading incoming connection":
+    let
+      src = makeStandardSwitchBuilder(TcpAutoAddress).withMaxConnsPerPeer(1).build()
+      dst = makeStandardSwitch(TcpAutoAddress)
+      identifying = dst.stallFirstIdentify()
+    dst.mountEcho()
+    await src.start()
+    await dst.start()
+    defer:
+      await allFutures(src.stop(), dst.stop())
+
+    await dst.connect(src)
+    await identifying.wait()
+
+    # The first dial has no address, and the second is over the limit of the peer.
+    for addrs in [newSeq[MultiAddress](), dst.peerAddrs]:
+      let stream = await src.dial(dst.peerId, addrs, @[EchoCodec])
+      check:
+        stream.transportDir == Direction.In
+        src.connManager.connCount(dst.peerId) == 1
+        await stream.echoes()
+
+    # A dial that asks for a new connection does not get the incoming one.
+    expect DialFailedError:
+      await src.connect(dst, reuseConnection = false)
+
+  asyncTest "An Identified handler can dial and reuse the identified connection":
+    for dir in [Direction.Out, Direction.In]:
+      checkpoint "direction: " & $dir
+      let
+        src = makeStandardSwitch(TcpAutoAddress)
+        dst = makeStandardSwitch(TcpAutoAddress)
+        held = dst.holdFirstIdentify()
+        dialedInHandler = newFuture[bool]("dialedInHandler")
+      dst.mountEcho()
+      proc onIdentified(
+          peerId: PeerId, event: PeerEvent
+      ) {.async: (raises: [CancelledError]).} =
+        try:
+          let muxer = src.connManager.selectMuxer(peerId)
+          check not muxer.upgrading
+          let stream = await src.dial(peerId, dst.peerAddrs, @[EchoCodec])
+          let ok = await stream.echoes()
+          await stream.close()
+          dialedInHandler.complete(ok and src.connManager.connCount(peerId) == 1)
+        except CatchableError:
+          dialedInHandler.complete(false)
+
+      src.addPeerEventHandler(onIdentified, PeerEventKind.Identified)
+      await src.start()
+      await dst.start()
+      defer:
+        await allFutures(src.stop(), dst.stop())
+
+      let connecting =
+        if dir == Direction.Out:
+          src.connect(dst)
+        else:
+          dst.connect(src)
+      await held.arrived.wait()
+      let muxer = src.connManager.selectMuxer(dst.peerId)
+      check:
+        muxer.connection.dir == dir
+        muxer.upgrading
+        not dialedInHandler.finished()
+
+      held.release(answers = true)
+      check await dialedInHandler
+      await connecting
 
   asyncTest "Ranked dialing stops at the candidate limit":
     let src = makeStandardSwitch()

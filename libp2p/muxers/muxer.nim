@@ -23,6 +23,7 @@ type
     streamHandler*: StreamHandler
     handler*: Future[void].Raising([])
     connection*: RawConn
+    upgrading*: bool ## True while upgrade runs and failure may close it.
 
   # user provider proc that returns a constructed Muxer
   MuxerConstructor* = proc(conn: RawConn): Muxer {.gcsafe, closure, raises: [].}

@@ -509,13 +509,15 @@ proc dialAndUpgrade*(
   ).valueOr:
     nil
 
-proc tryReusingConnection(self: Dialer, peerId: PeerId): Opt[Muxer] =
-  let muxer = self.connManager.selectMuxer(peerId)
-  if muxer == nil:
+proc tryReusingConnection(
+    self: Dialer, peerId: PeerId, skipUpgrading = false
+): Opt[Muxer] =
+  let muxer = self.connManager.selectMuxer(peerId, skipUpgrading = skipUpgrading)
+  if muxer.isNil:
     return Opt.none(Muxer)
 
   trace "Reusing existing connection", muxer, direction = $muxer.connection.dir
-  return Opt.some(muxer)
+  Opt.some(muxer)
 
 proc dropUser(self: Dialer, peerId: PeerId, dialLock: DialLock) {.raises: [].} =
   ## Drop the entry once nobody holds or waits for it, so the table stays bounded
@@ -552,6 +554,8 @@ proc finishUpgrade(
     self: Dialer, muxed: Muxer, dir: Direction
 ): Future[LPResult[void]] {.async: (raises: [CancelledError]).} =
   ## Store the muxer, learn who is on the other end, and announce the peer.
+  # On a failure this stays true, so no other dial can select the closing muxer.
+  muxed.upgrading = true
   var finished = false
   defer:
     if not finished:
@@ -568,27 +572,24 @@ proc finishUpgrade(
   except AsyncTimeoutError, IdentityNoMatchError, IdentityInvalidMsgError,
       MultiStreamError, LPStreamError, MuxerError:
     return err(getCurrentExceptionMsg(), DialerIdentifyCause)
+
+  # Publish the muxer before `Identified` handlers run so handlers dialing this
+  # peer reuse it instead of blocking on `dialLock`.
+  finished = true
+  muxed.upgrading = false
   await self.connManager.triggerPeerEvents(
     muxed.connection.peerId, PeerEvent(kind: PeerEventKind.Identified, initiator: true)
   )
-
-  finished = true
   ok()
 
-proc establishConnection(
+proc dialNewConnection(
     self: Dialer,
     peerId: Opt[PeerId],
     addrs: seq[MultiAddress],
     forceDial: bool,
-    reuseConnection: bool,
     dir: Direction,
     bypassBackoff: bool,
 ): Future[LPResult[Muxer]] {.async: (raises: [CancelledError]).} =
-  if reuseConnection:
-    peerId.ifValue(peerId):
-      self.tryReusingConnection(peerId).ifValue(mux):
-        return ok(mux)
-
   if addrs.len == 0:
     return err(DialerNoAddressesCause)
 
@@ -635,6 +636,79 @@ proc establishConnection(
     backoff.recordSuccess(peerId)
   ok(muxed)
 
+proc dialOrAwaitReady(
+    self: Dialer,
+    peerId: Opt[PeerId],
+    addrs: seq[MultiAddress],
+    forceDial: bool,
+    reuseConnection: bool,
+    dir: Direction,
+    bypassBackoff: bool,
+): Future[LPResult[Muxer]] {.async: (raises: [CancelledError]).} =
+  ## Dials a new connection, or reuses an upgrading incoming one once it finishes.
+  if not reuseConnection or peerId.isNone or
+      self.tryReusingConnection(peerId.get()).isNone:
+    return await self.dialNewConnection(peerId, addrs, forceDial, dir, bypassBackoff)
+
+  let
+    targetPeer = peerId.get()
+    ready = newAsyncEvent()
+    onIdentified: PeerEventHandler = proc(
+        identifiedPeer: PeerId, event: PeerEvent
+    ) {.async: (raises: [CancelledError]).} =
+      if identifiedPeer == targetPeer and not event.initiator:
+        ready.fire()
+  self.connManager.addPeerEventHandler(onIdentified, PeerEventKind.Identified)
+  let
+    dialFut = self.dialNewConnection(peerId, addrs, forceDial, dir, bypassBackoff)
+    readyWait = ready.wait()
+  defer:
+    self.connManager.removePeerEventHandler(onIdentified, PeerEventKind.Identified)
+    readyWait.cancelSoon()
+
+  try:
+    discard await race(dialFut, readyWait)
+  except CancelledError as exc:
+    await noCancel dialFut.cancelAndWait()
+    raise exc
+
+  if not dialFut.finished():
+    self.tryReusingConnection(targetPeer, skipUpgrading = true).ifValue(mux):
+      await noCancel dialFut.cancelAndWait()
+      if dialFut.completed() and dialFut.value().isOk():
+        return dialFut.value()
+      self.tryReusingConnection(targetPeer, skipUpgrading = true).ifValue(stillOpen):
+        return ok(stillOpen)
+      return err(DialerNoLinkCause)
+
+  await dialFut
+
+proc establishConnection(
+    self: Dialer,
+    peerId: Opt[PeerId],
+    addrs: seq[MultiAddress],
+    forceDial: bool,
+    reuseConnection: bool,
+    dir: Direction,
+    bypassBackoff: bool,
+): Future[LPResult[Muxer]] {.async: (raises: [CancelledError]).} =
+  ## Reuse a connection that finished its upgrade, or dial a new one.
+  if reuseConnection:
+    peerId.ifValue(peerId):
+      self.tryReusingConnection(peerId, skipUpgrading = true).ifValue(mux):
+        return ok(mux)
+
+  let dialed = await self.dialOrAwaitReady(
+    peerId, addrs, forceDial, reuseConnection, dir, bypassBackoff
+  )
+
+  # Fall back to an upgrading connection if dialing fails (e.g., no addrs or at limit).
+  if dialed.isErr and reuseConnection:
+    peerId.ifValue(peerId):
+      self.tryReusingConnection(peerId).ifValue(mux):
+        return ok(mux)
+  dialed
+
 proc internalConnect(
     self: Dialer,
     peerId: Opt[PeerId],
@@ -654,6 +728,12 @@ proc internalConnect(
     return await self.establishConnection(
       peerId, addrs, forceDial, reuseConnection, dir, bypassBackoff
     )
+
+  # Reuse before the lock, because a slow dial can hold the lock until its timeout.
+  # Skip an upgrading connection, because its failure would end the stream of this dial.
+  if reuseConnection and not forceDial:
+    self.tryReusingConnection(pid, skipUpgrading = true).ifValue(mux):
+      return ok(mux)
 
   # Ensure there's only one in-flight attempt per peer
   let dialLock = await self.acquireDialLock(pid)

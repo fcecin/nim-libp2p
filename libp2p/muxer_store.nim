@@ -5,7 +5,7 @@ import std/[tables, sequtils]
 import results
 from peerinfo import PeerId
 from muxers/muxer import Muxer
-from stream/connection import Direction
+from stream/connection import Direction, atEof, closed
 
 const MuxerStoreNoConnectionsCause = "No connections for peer"
 
@@ -74,11 +74,18 @@ proc getPeers*(s: MuxerStore, dir: Direction): seq[PeerId] =
       peers.add(peerId)
   return peers
 
-proc selectMuxer*(s: MuxerStore, peerId: PeerId, dir: Direction): Muxer =
+proc selectMuxer*(
+    s: MuxerStore, peerId: PeerId, dir: Direction, skipUpgrading = false
+): Muxer =
+  ## Select an open connection of the peer in direction `dir`.
+  ## A closed connection stays in the store until its close handler runs.
   s.muxed.withValue(peerId, muxers):
-    for _, m in muxers[]:
-      if m.connection.dir == dir:
-        return m
+    for m in muxers[]:
+      if m.connection.dir != dir or m.connection.closed or m.connection.atEof:
+        continue
+      if skipUpgrading and m.upgrading:
+        continue
+      return m
   return nil
 
 proc clear*(s: MuxerStore) =

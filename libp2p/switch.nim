@@ -417,12 +417,21 @@ proc setAdvertised*(
   s.setAdvertised(ProtoCodec(codec), advertised)
 
 proc upgrader(
-    switch: Switch, trans: Transport, conn: RawConn, observer: string
+    switch: Switch,
+    trans: Transport,
+    conn: RawConn,
+    observer: string,
+    upgraded: ref bool,
 ) {.async: (raises: [CancelledError, UpgradeError]).} =
   try:
     let muxed = await trans.upgrade(conn, Opt.none(PeerId)).wait(IncomingUpgradeTimeout)
+    # On a failure this stays true, because `upgradeMonitor` then closes `conn`.
+    muxed.upgrading = true
     (await switch.connManager.storeMuxer(muxed)).onErrorRaise(UpgradeError)
     await switch.peerStore.identify(muxed, conn.transportDir)
+    # Publish before `Identified` handlers run so dials from handlers reuse `muxed`.
+    upgraded[] = true
+    muxed.upgrading = false
     await switch.connManager.triggerPeerEvents(
       muxed.connection.peerId,
       PeerEvent(kind: PeerEventKind.Identified, initiator: false),
@@ -443,12 +452,11 @@ proc upgrader(
 proc upgradeMonitor(
     switch: Switch, trans: Transport, conn: RawConn, observer: string
 ) {.async: (raises: []).} =
-  var upgradeSuccessful = false
+  let upgraded = new(bool)
   let deadlineFut = sleepAsync(UpgradeTimeout)
   try:
-    await switch.upgrader(trans, conn, observer).wait(deadlineFut)
+    await switch.upgrader(trans, conn, observer, upgraded).wait(deadlineFut)
     trace "Incoming connection upgrade completed", conn
-    upgradeSuccessful = true
   except CancelledError:
     trace "Incoming connection upgrade canceled", conn
   except AsyncTimeoutError:
@@ -459,7 +467,7 @@ proc upgradeMonitor(
     libp2p_failed_upgrades_incoming.inc()
   finally:
     deadlineFut.cancelSoon()
-    if (not upgradeSuccessful) and (not isNil(conn)):
+    if (not upgraded[]) and (not isNil(conn)):
       await conn.close()
 
 proc accept(s: Switch, transport: Transport) {.async: (raises: []).} =
